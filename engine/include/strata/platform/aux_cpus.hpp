@@ -404,7 +404,147 @@ inline std::string set_topology(int host_cpu, const std::vector<int>& worker_cpu
             : plan.empty() ? " (nothing to do)" : " (on; " + std::to_string(moved) + " threads placed so far)");
 }
 
-#else  // not Linux: the same names, doing nothing
+#elif defined(_WIN32)
+
+namespace detail {
+
+struct WinState {
+    std::mutex mu;
+    Config cfg;
+    std::atomic<bool> enabled{false};
+    std::atomic<bool> have_plan{false};
+    std::vector<int> allowed;
+    std::vector<int> plan;
+    std::vector<int> workers;
+    int host_cpu = -1;
+    uint64_t target_mask = 0;
+    std::set<uint32_t> owned;
+};
+
+inline WinState& state() {
+    static WinState s;
+    return s;
+}
+
+}  // namespace detail
+
+inline bool configure(const std::string& spec, std::string& err) {
+    Config cfg;
+    if (!parse_spec(spec, cfg, err)) return false;
+    detail::WinState& s = detail::state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.cfg = std::move(cfg);
+    s.allowed.clear();
+    const uint64_t pmask = strata::platform::win_process_affinity_mask();
+    for (int c = 0; c < 64; ++c)
+        if ((pmask >> c) & 1ull) s.allowed.push_back(c);
+    return true;
+}
+
+inline void note_owned_thread() {
+    detail::WinState& s = detail::state();
+    const uint32_t tid = strata::platform::win_current_tid();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.owned.insert(tid);
+}
+
+inline int sweep() {
+    detail::WinState& s = detail::state();
+    if (!s.enabled.load(std::memory_order_acquire) || !s.have_plan.load(std::memory_order_acquire)) return 0;
+    uint64_t mask = 0;
+    std::vector<uint32_t> owned;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        mask = s.target_mask;
+        owned.assign(s.owned.begin(), s.owned.end());
+    }
+    if (mask == 0) return 0;
+    return strata::platform::win_sweep_threads_affinity(mask, owned.data(), owned.size());
+}
+
+inline void pin_current_thread() {
+    detail::WinState& s = detail::state();
+    if (!s.enabled.load(std::memory_order_acquire) || !s.have_plan.load(std::memory_order_acquire)) return;
+    const uint32_t tid = strata::platform::win_current_tid();
+    uint64_t mask = 0;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (s.owned.count(tid)) return;
+        mask = s.target_mask;
+    }
+    if (mask != 0) (void) strata::platform::win_set_current_thread_affinity(mask);
+}
+
+inline int restore() {
+    detail::WinState& s = detail::state();
+    s.enabled.store(false, std::memory_order_release);
+    uint64_t pmask = strata::platform::win_process_affinity_mask();
+    std::vector<uint32_t> owned;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        owned.assign(s.owned.begin(), s.owned.end());
+    }
+    if (pmask == 0) return 0;
+    return strata::platform::win_sweep_threads_affinity(pmask, owned.data(), owned.size());
+}
+
+inline void set_enabled(bool on) {
+    detail::WinState& s = detail::state();
+    if (on) {
+        s.enabled.store(true, std::memory_order_release);
+        (void) sweep();
+    } else {
+        (void) restore();
+    }
+}
+
+inline bool enabled() { return detail::state().enabled.load(std::memory_order_acquire); }
+inline bool place_off_host() { return false; }
+inline int release_host_inheritors() { return 0; }
+
+inline std::vector<int> plan() {
+    detail::WinState& s = detail::state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    return s.plan;
+}
+
+inline std::string set_topology(int host_cpu, const std::vector<int>& worker_cpus) {
+    detail::WinState& s = detail::state();
+    std::vector<int> plan;
+    std::string note;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (s.allowed.empty()) {
+            const uint64_t pmask = strata::platform::win_process_affinity_mask();
+            for (int c = 0; c < 64; ++c)
+                if ((pmask >> c) & 1ull) s.allowed.push_back(c);
+        }
+        std::vector<LogicalCpu> allowed;
+        for (int c : s.allowed) allowed.push_back({c, 0, c / 2});
+        plan = s.cfg.use_list ? restrict_list(s.cfg.list, allowed, host_cpu, worker_cpus)
+                              : derive(allowed, host_cpu, worker_cpus);
+        s.plan = plan;
+        s.workers = worker_cpus;
+        s.host_cpu = host_cpu;
+        uint64_t mask = 0;
+        for (int c : plan)
+            if (c >= 0 && c < 64) mask |= (1ull << c);
+        s.target_mask = mask;
+        s.have_plan.store(mask != 0, std::memory_order_release);
+        for (size_t i = 0; i < plan.size(); ++i) note += (i ? "," : "") + std::to_string(plan[i]);
+    }
+    if (plan.empty()) note = "none spare";
+    int moved = 0;
+    if (s.cfg.on && !plan.empty()) {
+        s.enabled.store(true, std::memory_order_release);
+        moved = sweep();
+    }
+    return "strata aux cpus (win32): threads that are neither pool workers nor the host go to CPUs " + note +
+           (!s.cfg.on ? " (off at start)" : plan.empty() ? " (nothing to do)"
+            : " (on; " + std::to_string(moved) + " threads placed)");
+}
+
+#else  // other OS: the same names, doing nothing
 
 inline bool configure(const std::string& spec, std::string& err) {
     Config cfg;
