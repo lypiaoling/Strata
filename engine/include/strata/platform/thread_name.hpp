@@ -14,12 +14,21 @@
 #include <cstdio>
 #endif
 
+#if defined(_WIN32)
+#include <cstddef>
+#include <cstdint>
+#endif
+
 namespace strata::platform {
 
 /// Gives the calling thread a name: "strata-pool-3" for `name_this_thread("strata-pool", 3)`, "strata-host" for no index.
 /// Linux keeps 15 characters, the rest is cut.  Never fails loudly: a system that cannot name a thread leaves it unnamed.
 #if defined(_WIN32)
 void name_this_thread(const char* base, int index = -1);
+uint64_t win_process_affinity_mask();
+uint32_t win_current_tid();
+bool win_set_current_thread_affinity(uint64_t mask);
+int win_sweep_threads_affinity(uint64_t mask, const uint32_t* owned_tids, size_t n_owned);
 #else
 inline void name_this_thread(const char* base, int index = -1) {
 #if defined(__linux__) || defined(__APPLE__)

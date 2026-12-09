@@ -7,6 +7,7 @@ on:
       - build-pr8860-sm86
       - build-sm86-super
       - build-sm86-super-w32
+      - build-sm86-lossless-ultra
 
 jobs:
   build-win-sm86:
@@ -75,9 +76,9 @@ jobs:
           dumpbin /dependents dist/strata.exe | Out-File -Encoding utf8 dist/dependents.txt
           Get-Content dist/dependents.txt
 
-      - name: Upload strata-super-win-sm86-w32 Artifact
+      - name: Upload strata-lossless-ultra-win-sm86-w32 Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: strata-super-win-sm86-w32
+          name: strata-lossless-ultra-win-sm86-w32
           path: dist/
           retention-days: 7

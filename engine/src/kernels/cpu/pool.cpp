@@ -26,6 +26,7 @@
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <tlhelp32.h>
 #include "pool_affinity_win.hpp"
 #else
 #include <dirent.h>
@@ -1898,6 +1899,49 @@ void name_this_thread(const char* base, int index) {
     for (; name[i] != '\0' && i < 63; ++i) wide[i] = (wchar_t) (unsigned char) name[i];
     wide[i] = L'\0';
     (void) fn(GetCurrentThread(), wide);
+}
+
+uint64_t win_process_affinity_mask() {
+    DWORD_PTR proc_mask = 0, sys_mask = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask)) return 0;
+    return (uint64_t) proc_mask;
+}
+
+uint32_t win_current_tid() {
+    return (uint32_t) GetCurrentThreadId();
+}
+
+bool win_set_current_thread_affinity(uint64_t mask) {
+    if (mask == 0) return false;
+    return SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) mask) != 0;
+}
+
+int win_sweep_threads_affinity(uint64_t mask, const uint32_t* owned_tids, size_t n_owned) {
+    if (mask == 0) return 0;
+    const DWORD pid = GetCurrentProcessId();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    int moved = 0;
+    if (Thread32First(snap, &te)) {
+        do {
+            if (te.dwSize < FIELD_OFFSET(THREADENTRY32, th32OwnerProcessID) + sizeof(te.th32OwnerProcessID)) continue;
+            if (te.th32OwnerProcessID != pid) continue;
+            bool is_owned = false;
+            for (size_t i = 0; i < n_owned; ++i) {
+                if (owned_tids[i] == (uint32_t) te.th32ThreadID) { is_owned = true; break; }
+            }
+            if (is_owned) continue;
+            HANDLE h = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION, FALSE, te.th32ThreadID);
+            if (h != nullptr) {
+                if (SetThreadAffinityMask(h, (DWORD_PTR) mask) != 0) ++moved;
+                CloseHandle(h);
+            }
+        } while (Thread32Next(snap, &te));
+    }
+    CloseHandle(snap);
+    return moved;
 }
 }  // namespace strata::platform
 #endif

@@ -1397,7 +1397,14 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
                  const unsigned long long* dst2) {
     if (cap <= 0) return;
     if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs: blob size must be a multiple of 16\n"); std::exit(1); }
-    fetch_blobs_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
+    static const int nblk = [] {
+        if (const char* e = std::getenv("STRATA_FETCH_BLOCKS"); e != nullptr && e[0] != '\0') {
+            const int v = std::atoi(e);
+            if (v >= 4 && v <= 512) return v;
+        }
+        return 48 * 8;
+    }();
+    fetch_blobs_kernel<<<nblk, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16), dst2);
     check("fetch_blobs");
 }
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap, void* stream) {
