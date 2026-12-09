@@ -1,10 +1,11 @@
-name: Build Strata PR8860 Windows sm_86 (q4_lite)
+name: Build Strata Super Windows sm_86 (q4_lite W16)
 
 on:
   workflow_dispatch:
   push:
     branches:
       - build-pr8860-sm86
+      - build-sm86-super
 
 jobs:
   build-win-sm86:
@@ -48,6 +49,7 @@ jobs:
             -DSTRATA_NATIVE_EXPERTS=ON `
             -DSTRATA_PORTABLE=ON `
             -DSTRATA_GEOMETRY=q4_lite `
+            -DSTRATA_WINDOW_MAX_T=16 `
             -DSTRATA_KEEP_SYMBOLS=OFF `
             "-DCMAKE_CUDA_ARCHITECTURES=86-real" `
             "-DCMAKE_CUDA_COMPILER=$cuda/bin/nvcc.exe" `
@@ -72,9 +74,9 @@ jobs:
           dumpbin /dependents dist/strata.exe | Out-File -Encoding utf8 dist/dependents.txt
           Get-Content dist/dependents.txt
 
-      - name: Upload strata-pr8860-win-sm86 Artifact
+      - name: Upload strata-super-win-sm86-w16 Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: strata-pr8860-win-sm86
+          name: strata-super-win-sm86-w16
           path: dist/
           retention-days: 7
