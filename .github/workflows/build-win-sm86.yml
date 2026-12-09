@@ -1,0 +1,80 @@
+name: Build Strata PR8860 Windows sm_86 (q4_lite)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - build-pr8860-sm86
+
+jobs:
+  build-win-sm86:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Checkout PR #8860
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC 2022 x64
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install CUDA 13.0.2 Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.36
+        id: cuda
+        with:
+          cuda: '13.0.2'
+          method: 'network'
+
+      - name: Install Ninja
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+          }
+          cmake --version
+          ninja --version
+          nvcc --version
+
+      - name: Configure Strata (q4_lite, sm_86 only)
+        shell: pwsh
+        run: |
+          $cuda = $env:CUDA_PATH -replace '\\', '/'
+          Write-Host "Using CUDA_PATH=$cuda"
+          cmake -G Ninja -S engine -B build `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DSTRATA_ENABLE_CUDA=ON `
+            -DSTRATA_BUILD_TESTS=OFF `
+            -DSTRATA_NATIVE_EXPERTS=ON `
+            -DSTRATA_PORTABLE=ON `
+            -DSTRATA_GEOMETRY=q4_lite `
+            -DSTRATA_KEEP_SYMBOLS=OFF `
+            "-DCMAKE_CUDA_ARCHITECTURES=86-real" `
+            "-DCMAKE_CUDA_COMPILER=$cuda/bin/nvcc.exe" `
+            "-DCUDAToolkit_ROOT=$cuda"
+
+      - name: Build strata.exe (-j 3)
+        shell: pwsh
+        run: |
+          cmake --build build --target strata -j 3
+
+      - name: Verify binary & collect artifact
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem build -Recurse -Filter strata.exe | Select-Object -First 1
+          if (-not $exe) { throw "strata.exe not found!" }
+          Write-Host "Built: $($exe.FullName) ($([math]::Round($exe.Length/1MB, 1)) MB)"
+          & $exe.FullName --geometry
+          & $exe.FullName --version
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item $exe.FullName dist/strata.exe
+          (Get-FileHash dist/strata.exe -Algorithm SHA256).Hash | Out-File -Encoding ascii dist/strata.exe.sha256
+          dumpbin /dependents dist/strata.exe | Out-File -Encoding utf8 dist/dependents.txt
+          Get-Content dist/dependents.txt
+
+      - name: Upload strata-pr8860-win-sm86 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: strata-pr8860-win-sm86
+          path: dist/
+          retention-days: 7
