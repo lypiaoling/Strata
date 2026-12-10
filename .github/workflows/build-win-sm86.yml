@@ -1,4 +1,4 @@
-name: Build Strata Super Windows sm_86 (q4_lite W32)
+name: Build Strata Lossless Ultra v2 Windows sm_86 (q4_lite W32)
 
 on:
   workflow_dispatch:
@@ -8,6 +8,7 @@ on:
       - build-sm86-super
       - build-sm86-super-w32
       - build-sm86-lossless-ultra
+      - build-sm86-lossless-ultra-v2
 
 jobs:
   build-win-sm86:
@@ -76,9 +77,9 @@ jobs:
           dumpbin /dependents dist/strata.exe | Out-File -Encoding utf8 dist/dependents.txt
           Get-Content dist/dependents.txt
 
-      - name: Upload strata-lossless-ultra-win-sm86-w32 Artifact
+      - name: Upload strata-lossless-ultra-v2-win-sm86-w32 Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: strata-lossless-ultra-win-sm86-w32
+          name: strata-lossless-ultra-v2-win-sm86-w32
           path: dist/
           retention-days: 7
