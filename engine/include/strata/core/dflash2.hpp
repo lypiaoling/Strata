@@ -30,6 +30,7 @@
 #include <memory>
 #include <string>
 #include "strata/spec/ubtree.hpp"
+#include "strata/spec/dflash2_vocab_band.hpp"
 
 #include <vector>
 
@@ -198,8 +199,8 @@ private:
     void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd, bool prefer_tc = false);
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true,
                         const int32_t* pos_dev = nullptr, const int32_t* epoch_dev = nullptr);
-    bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
-    bool capture(int n, const float* taps, std::string& err);
+    bool record_block(cudaStream_t cs, std::string& err, bool rope = true, bool full_vocab = true);
+    bool capture(int n, const float* taps, std::string& err, bool full_vocab = true);
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
     bool capture_spec_ctx(int n, const float* taps, std::string& err);
     cudaError_t clear_ring_tags_gpu(int64_t pos0, int count, cudaStream_t cs);
@@ -272,6 +273,11 @@ private:
     uint32_t* topscratch_ = nullptr;
     cudaGraphExec_t exec_[kRows + 1] = {};
     cudaGraphExec_t exec_tree_[kRows + 1] = {};
+    cudaGraphExec_t exec_full_[kRows + 1] = {};
+    cudaGraphExec_t exec_tree_full_[kRows + 1] = {};
+    int64_t head_row_bytes_ = 0;
+    strata::spec::Df2VocabBand vocab_band_{};
+    strata::spec::Df2MidVocabState midvocab_{};
     const float* graph_taps_ = nullptr;
     int ndraft_ = kDrafts;
     bool tree_mode_ = false;
