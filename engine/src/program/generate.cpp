@@ -4207,6 +4207,7 @@ int main(int argc, char** argv) {
         // The chain continues here in a second statement: one chain of 120+ `else if` passed MSVC's limit of 128
         // nested blocks (C1061).  The order of the tests and what each does are unchanged.
         if (!parsed) {
+        parsed = true;
         if (a == "--expert-cache") {
             const std::string v = next("--expert-cache");
             o.expert_cache = (v == "auto") ? -1 : std::atoi(v.c_str());
@@ -4434,7 +4435,11 @@ int main(int argc, char** argv) {
             else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
             else { std::fprintf(stderr, "--cvec-dir: per-layer or single:L, got '%s'\n", d.c_str()); return 2; }
         }
-        else if (a == "--lora") {
+        else parsed = false;
+        }
+        // Third statement to stay well under MSVC's 128-nested-block limit (C1061).
+        if (!parsed) {
+        if (a == "--lora") {
             const std::string spec = next("--lora");
             const size_t eq = spec.find('=');
             if (eq == std::string::npos || eq == 0 || eq + 1 >= spec.size()) {
