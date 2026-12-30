@@ -2267,7 +2267,7 @@ class StrataEngine:
         predict = sampling.get("strata_predict")
         if isinstance(predict, list) and predict and all(isinstance(t, int) and not isinstance(t, bool) and t >= 0 for t in predict):
             keys += " prediction=" + ",".join(str(t) for t in predict)
-        return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
+        return keys + StrataEngine.projection_key(sampling) + StrataEngine.lora_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
 
     @staticmethod
     def projection_key(sampling: dict) -> str:
@@ -2275,6 +2275,40 @@ class StrataEngine:
         started with one (--control-vector-scaled; an engine without one ignores the key).  Absent = on."""
         on = sampling.get("experimental_speed_projection")
         return f" cvec={int(on)}" if isinstance(on, bool) else ""
+
+    @staticmethod
+    def format_lora_spec(val) -> str | None:
+        if val is None:
+            return None
+        if isinstance(val, str):
+            s = val.strip()
+            return s or None
+        if isinstance(val, list):
+            if not val:
+                return "none"
+            parts = [str(x).strip() for x in val if str(x).strip()]
+            return ",".join(parts) if parts else "none"
+        if isinstance(val, dict):
+            if not val:
+                return "none"
+            parts = []
+            for k, v in val.items():
+                if not isinstance(k, str) or not k.strip():
+                    raise ValueError(f"lora: invalid adapter name {k!r}")
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+                    raise ValueError(f"lora[{k!r}]: expected finite scale, got {v!r}")
+                parts.append(f"{k.strip()}:{float(v)!r}")
+            return ",".join(parts) if parts else "none"
+        raise ValueError(f"lora: expected string, list, or object, got {type(val).__name__}")
+
+    @staticmethod
+    def lora_key(sampling: dict) -> str:
+        spec = StrataEngine.format_lora_spec(sampling.get("lora"))
+        if not spec:
+            return ""
+        if any(c.isspace() for c in spec):
+            raise ValueError(f"lora: whitespace is not allowed in {spec!r}")
+        return f" lora={spec}"
 
     def _send(self, text: str):
         btrace("send>", text[:60])
@@ -2820,6 +2854,8 @@ class StrataEngine:
                     continue
                 if getattr(rq, "_strata_co", False) or len(prompt) < 32 or total + len(prompt) > COALESCE_TOKENS:
                     continue
+                if getattr(rq, "_strata_lora", "") != getattr(cancel, "_strata_lora", ""):
+                    continue
                 if cold_only:
                     if len(prompt) < 2048:
                         continue
@@ -2998,6 +3034,8 @@ class StrataEngine:
                                    nemochonk=getattr(self, "nemochonk_engine", False),
                                    muse=getattr(self, "muse_engine", False),
                                    split=getattr(self, "split_engine", False))   # (the hold's key goes on per leg: leg_keys below)
+        if cancel is not None:
+            cancel._strata_lora = StrataEngine.lora_key(sampling or {})
         # logprobs: only an admission's token can have an LP line here (the slot's "BT" lines carry none), so the
         # server refuses these requests unless max_tokens is 1.  The lines go to the request itself, through its
         # cancel Event: several requests read control lines at once, and the engine's lp_lines is one attribute.
@@ -6178,6 +6216,7 @@ class Service:
                 pass
         self.fit_max_tokens = fit_max_tokens          # default: clamp the output cap to the room left; False (--no-fit-max-tokens) = 400
         self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
+        self.lora_presets: dict[str, dict] = {}       # model-name -> {lora, experimental_speed_projection, ...}
         self.strict_model: bool = os.environ.get("STRATA_STRICT_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
         self.any_model: bool = os.environ.get("STRATA_ANY_MODEL", "").strip().lower() in ("1", "true", "yes", "on")
         self.opencc = None                            # opt-in OpenCC output filter converter (--opencc / config "opencc" / $STRATA_OPENCC / opencc.txt)
@@ -6723,6 +6762,8 @@ class Service:
                 return None
             if ((self.hy4 or getattr(self, "family", None) == "hy4-flash") and asked_l == "hy4-flash") or (self.inkling and asked_l == "inkling-2-mini") or (getattr(self, "ling32", False) and asked_l == "ling-3.2-air") or (getattr(self, "nemochonk", False) and asked_l in nemochonk_kind.MODEL_IDS) or (getattr(self, "muse", False) and asked_l == muse_kind.ARCH):
                 return None
+        if "+" in asked_s and self._resolve_lora_preset({"model": asked_s}) is not None:
+            return None
         is_strata_id = self.is_strata_model_id(asked_l)
         if not self.strict_model and not is_strata_id:
             return None
@@ -8319,7 +8360,10 @@ class Service:
         # #11459: internal MCP rounds reuse the request event and do not always pass req.
         scope = getattr(cancel, "_strata_reasoning_scope", None)
         if scope is None:
-            scope = self._reasoning_scope(req or {}, getattr(cancel, "_strata_key", None), tools)
+            req_d = req or {}
+            preset = self._resolve_lora_preset(req_d)
+            eff_lora = req_d.get("lora") if req_d.get("lora") is not None else (preset.get("lora") if preset else None)
+            scope = self._reasoning_scope(req_d, getattr(cancel, "_strata_key", None), tools, lora=eff_lora)
             if cancel is not None:
                 cancel._strata_reasoning_scope = scope
         thread = self._restore_reasoning(messages, scope, preserve=keep_hist)
@@ -8726,13 +8770,34 @@ class Service:
             norm.append([name, args])
         return text + ("\n\0" + json.dumps(norm, sort_keys=True, ensure_ascii=False) if norm else "")
 
+    def _resolve_lora_preset(self, sampling) -> dict | None:
+        if not isinstance(sampling, dict):
+            return None
+        asked_model = sampling.get("model")
+        if isinstance(asked_model, str) and asked_model in self.lora_presets:
+            return self.lora_presets[asked_model]
+        if isinstance(asked_model, str) and "+" in asked_model and sampling.get("lora") is None:
+            loaded_raw = str((getattr(self.engine, "info", None) or {}).get("lora") or "")
+            loaded_names = {x.strip() for x in loaded_raw.split(",") if x.strip() and x.strip() != "0"}
+            segs = asked_model.split("+")[1:]
+            if segs and all((s.split(":", 1)[0] in loaded_names or s in ("none", "off", "0")) for s in segs):
+                return {"lora": ",".join(segs)}
+        return None
+
     @staticmethod
-    def _reasoning_scope(req, principal, tools) -> bytes:
+    def _reasoning_scope(req, principal, tools, lora=None) -> bytes:
         # #11459: use the authenticated identity, not a client-supplied replacement for it.
         # Only the digest lives beyond this request. Do not log keys, text or hashes.
         identity = [principal, req.get("user"), req.get("safety_identifier"),
                     req.get("conversation_id"), req.get("strata_conversation_id"),
                     req.get("strata_mcp") is True, tools]
+        if lora is not None:
+            try:
+                lora_norm = StrataEngine.format_lora_spec(lora)
+            except ValueError:
+                lora_norm = lora
+            if lora_norm:
+                identity.append(("lora", lora_norm))
         data = json.dumps(identity, sort_keys=True, separators=(",", ":"), default=str).encode()
         return hashlib.blake2b(data, digest_size=16).digest()
 
@@ -8920,9 +8985,10 @@ class Service:
             greedy=asks_greedy(sampling, self.shared, self.sampling_defaults),
         )
         defaults = {**card, **self.sampling_defaults, **self.shared}
-        if defaults:                   # the request's own fields win (explicit 0 stays greedy)
+        preset = self._resolve_lora_preset(sampling)
+        if defaults or preset:         # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
-            sampling = {**defaults, **req_values}
+            sampling = {**defaults, **(preset or {}), **req_values}
         if self.loop_direct_t1 and not thinking and not req_explicit_loop_passes:
             loaded_passes = int(((getattr(self.engine, "info", None) or {}).get("loop_passes")) or 0)
             if loaded_passes >= 2:
@@ -13899,10 +13965,26 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         print(line, flush=True)
     svc.codex_thread_titles = cfg.get("codex_thread_titles") is True    # #923: opt-in, off by default
     svc.codex_compaction_cache = cfg.get("codex_compaction_cache") is True   # #924: opt-in, off by default
+    presets_cfg = cfg.get("lora_presets")
+    if presets_cfg is not None:
+        if not isinstance(presets_cfg, dict):
+            raise SystemExit("[strata] config lora_presets must be an object mapping model name -> {lora, ...}")
+        svc.lora_presets = {str(k).strip(): dict(v) for k, v in presets_cfg.items() if isinstance(v, dict) and str(k).strip()}
+    aliases_cfg = cfg.get("aliases")
+    if svc.lora_presets:
+        extra_aliases = list(svc.lora_presets.keys())
+        if aliases_cfg is None:
+            aliases_cfg = extra_aliases
+        elif isinstance(aliases_cfg, list):
+            aliases_cfg = [*aliases_cfg, *extra_aliases]
+        elif isinstance(aliases_cfg, str):
+            aliases_cfg = [*aliases_cfg.split(","), *extra_aliases]
     try:
-        svc.set_aliases(cfg.get("aliases"))             # #297: other names the model answers to
+        svc.set_aliases(aliases_cfg)                    # #297: other names the model answers to
     except ValueError as e:
         raise SystemExit(f"[strata] config {e}")
+    if svc.lora_presets:
+        print(f"[strata] lora presets: {list(svc.lora_presets.keys())}", flush=True)
     if svc.aliases:
         print(f"[strata] model aliases: {', '.join(svc.aliases)}", flush=True)
     if a.strict_model or cfg.get("strict_model") is True:
