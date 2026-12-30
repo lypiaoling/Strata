@@ -5199,11 +5199,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-publish-kernel") o.no_publish_kernel = true;
         else if (a == "--no-fused-gdn") o.no_fused_gdn = true;
         else if (a == "--no-fast-select") o.no_fast_select = true;
-        else parsed = false;
-        }
-        // Fourth chain segment to stay well below MSVC's 128 nested-block limit (C1061).
-        if (!parsed) {
-        if (a == "--lora") {
+        else if (a == "--lora") {
             const std::string spec = next("--lora");
             const size_t eq = spec.find('=');
             if (eq == std::string::npos || eq == 0 || eq + 1 >= spec.size()) {
