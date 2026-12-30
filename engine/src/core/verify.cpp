@@ -2118,7 +2118,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 #if defined(STRATA_GPU_METAL)
         pcie_fetch_overlap_ = false;
 #else
-        pcie_fetch_overlap_ = strata::core::pcie_fetch_overlap_env_on(std::getenv("STRATA_PCIE_FETCH_OVERLAP"));
+        const char* pcie_ov_env = std::getenv("STRATA_PCIE_FETCH_OVERLAP");
+        if (pcie_ov_env == nullptr || pcie_ov_env[0] == '\0') pcie_ov_env = std::getenv("STRATA_FETCH_OVERLAP");
+        pcie_fetch_overlap_ = strata::core::pcie_fetch_overlap_env_on(pcie_ov_env);
         if (pcie_fetch_overlap_ && pcie_cs_ == nullptr) {
             const bool made =
                 make_stream(&pcie_cs_, gp_hi) == cudaSuccess &&
@@ -2707,8 +2709,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         pcie_fetch_overlap_, pcie_ov_metal, ar_on(), dev_hits, sink_.pcie_mode,
         pcie_cs_ != nullptr && pcie_fork_ != nullptr && pcie_join_ != nullptr,
         m_bal_ != nullptr, prof_on_);
+    const char* pcie_ctas_env = std::getenv("STRATA_PCIE_OVERLAP_CTAS");
+    if (pcie_ctas_env == nullptr || pcie_ctas_env[0] == '\0') pcie_ctas_env = std::getenv("STRATA_FETCH_BLOCKS");
     const int pcie_fetch_ctas = pcie_fetch_ov
-        ? strata::core::pcie_fetch_overlap_ctas_env(std::getenv("STRATA_PCIE_OVERLAP_CTAS"))
+        ? strata::core::pcie_fetch_overlap_ctas_env(pcie_ctas_env)
         : 0;
 #if defined(STRATA_GPU_METAL)
     constexpr bool tail_renorm_env = false;
