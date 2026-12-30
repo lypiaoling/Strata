@@ -1,13 +1,10 @@
-name: Build Strata Lossless Ultra v6 Windows sm_86 (v0.2.46 q4_lite W32 + PEFT Multi-LoRA + sccache)
+name: Build Strata Lossless Ultra v6 Windows sm_86 (v0.2.46 q4_lite W32 + PEFT Multi-LoRA)
 
 on:
   workflow_dispatch:
   push:
     branches:
       - build-sm86-lossless-ultra-v6
-
-env:
-  SCCACHE_GHA_ENABLED: "true"
 
 jobs:
   build-win-sm86:
@@ -21,9 +18,6 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
-
-      - name: Setup sccache (MSVC + NVCC GHA Cache)
-        uses: mozilla-actions/sccache-action@v0.0.11
 
       - name: Install CUDA 13.0.2 Toolkit
         uses: Jimver/cuda-toolkit@v0.2.36
@@ -41,9 +35,8 @@ jobs:
           cmake --version
           ninja --version
           nvcc --version
-          sccache --version
 
-      - name: Configure Strata (v0.2.46 q4_lite W32, sm_86 only, sccache)
+      - name: Configure Strata (v0.2.46 q4_lite W32, sm_86 only)
         shell: pwsh
         run: |
           $cuda = $env:CUDA_PATH -replace '\\', '/'
@@ -57,18 +50,16 @@ jobs:
             -DSTRATA_GEOMETRY=q4_lite `
             -DSTRATA_WINDOW_MAX_T=32 `
             -DSTRATA_KEEP_SYMBOLS=OFF `
-            -DCMAKE_C_COMPILER_LAUNCHER=sccache `
-            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
-            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache `
             "-DCMAKE_CUDA_ARCHITECTURES=86-real" `
             "-DCMAKE_CUDA_COMPILER=$cuda/bin/nvcc.exe" `
             "-DCUDAToolkit_ROOT=$cuda"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build strata.exe (-j 3)
         shell: pwsh
         run: |
           cmake --build build --target strata -j 3
-          sccache --show-stats
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify binary & collect artifact
         shell: pwsh
