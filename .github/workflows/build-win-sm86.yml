@@ -67,9 +67,16 @@ jobs:
           $exe = Get-ChildItem build -Recurse -Filter strata.exe | Select-Object -First 1
           if (-not $exe) { throw "strata.exe not found!" }
           Write-Host "Built: $($exe.FullName) ($([math]::Round($exe.Length/1MB, 1)) MB)"
+          $env:PATH = "$env:CUDA_PATH\bin\x64;$env:CUDA_PATH\bin;$env:PATH"
           & $exe.FullName --geometry
+          if ($LASTEXITCODE -ne 0) { throw "--geometry failed with exit code $LASTEXITCODE" }
           & $exe.FullName --version
+          if ($LASTEXITCODE -ne 0) { throw "--version failed with exit code $LASTEXITCODE" }
           & $exe.FullName --build-info
+          if ($LASTEXITCODE -ne 0) { throw "--build-info failed with exit code $LASTEXITCODE" }
+          & $exe.FullName --pack x --expert-cache 2330 --expert-profile y --draft dflash2 --lora a=C:\b:0.0 --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "CLI parser smoke test failed with exit code $LASTEXITCODE" }
+          Write-Host "CLI parser smoke test (all 3 chains + --lora): PASS"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item $exe.FullName dist/strata.exe
           (Get-FileHash dist/strata.exe -Algorithm SHA256).Hash | Out-File -Encoding ascii dist/strata.exe.sha256
