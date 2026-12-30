@@ -25,13 +25,12 @@ jobs:
       - name: Setup sccache (MSVC + NVCC GHA Cache)
         uses: mozilla-actions/sccache-action@v0.0.11
 
-      - name: Install Minimal CUDA 13.0.2 Toolkit
+      - name: Install CUDA 13.0.2 Toolkit
         uses: Jimver/cuda-toolkit@v0.2.36
         id: cuda
         with:
           cuda: '13.0.2'
           method: 'network'
-          sub-packages: '["nvcc", "crt", "cudart", "cccl", "cublas", "cublas_dev", "curand_dev", "nvml_dev", "cuobjdump", "visual_studio_integration"]'
 
       - name: Install Ninja
         shell: pwsh
