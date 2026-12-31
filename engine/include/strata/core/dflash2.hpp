@@ -248,6 +248,7 @@ public:
     void spec_ctx_cancel(int timeout_ms = 5000);
     bool spec_ctx_ready() const { return spec_ctx_ready_; }
     bool spec_ctx_in_flight() const { return spec_ctx_in_flight_; }
+    bool spec_ctx_timed_out() const { return spec_ctx_timed_out_; }
     /// Non-blocking overlap block launch/finish and pipelined B2->B3 chaining without intermediate cudaStreamSynchronize.
     bool draft_block_overlap_launch(int64_t s_start, const int32_t* prefix_toks, int n_prefix, std::string& err);
     bool draft_block_overlap_finish(int n_prefix, int32_t* drafts, float* probs, int& n_out, std::string& err);

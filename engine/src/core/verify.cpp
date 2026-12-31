@@ -193,6 +193,10 @@ bool batch_wide_commit_groups_enabled() {
 #include <exception>
 #include "strata/platform/cpu_relax.hpp"
 
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+#define STRATA_VERIFY_TAPS_READY 1
+#endif
+
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
 namespace strata::kernels {
 bool qsa_gate_quantize_q8_1_fused(const float* a, const float* q, void* dst, int rows, int nh, int hd, void* stream);
@@ -1083,7 +1087,7 @@ Verifier::~Verifier() {
     for (cudaEvent_t e : {mfork_, mjoin_, pfork_, pjoin_})
         if (e) cudaEventDestroy(e);
     if (commit_done_) cudaEventDestroy(commit_done_);
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+#ifdef STRATA_VERIFY_TAPS_READY
     if (taps_ready_ev_) cudaEventDestroy(taps_ready_ev_);
 #endif
     if (ev_done_) cudaEventDestroy(ev_done_);
@@ -1299,7 +1303,7 @@ bool Verifier::gather_taps(float* landing, int landing_device, int row0, int row
     return true;
 }
 
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+#ifdef STRATA_VERIFY_TAPS_READY
 bool Verifier::enable_taps_ready_event(std::string& err) {
     if (taps_ready_ev_ != nullptr) return true;
     if (!tap_on_ || g_ == nullptr || lb_ != 0 || le_ != g_->n_layers || next_ != nullptr
@@ -2755,6 +2759,35 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     }
 #endif
 
+#ifdef STRATA_VERIFY_TAPS_READY
+    bool taps_ready_pending = taps_ready_ev_ != nullptr && tap_on_ && !batch_rec_ && !tree_rec_ && T <= kVerifyMaxT;
+    // tap_layers_ holds the actual layers (block inputs already shifted by one) in pack order.
+    // A loop can revisit layers and materialize a corrected tap later. Keep its event before the head.
+    int max_tap_layer = -1;
+    if (taps_ready_pending && !tap_layers_.empty()
+#ifdef STRATA_WITH_LOOP
+        && !loop_on
+#endif
+    ) {
+        max_tap_layer = *std::max_element(tap_layers_.begin(), tap_layers_.end());
+    }
+    auto record_taps_ready = [&]() {
+        if (!taps_ready_pending) return true;
+        // The drafter waits outside this graph. An external record node signals it on each replay.
+        if (cudaEventRecordWithFlags(taps_ready_ev_, cs, cudaEventRecordExternal) != cudaSuccess) {
+            err = "verify: record taps_ready_ev_";
+            return false;
+        }
+        taps_ready_pending = false;
+        return true;
+    };
+    // pre and post visit the groups in order on cs. Only the last group completes all rows.
+    auto tap_written = [&](int64_t l, int grp) {
+        if (l == max_tap_layer && grp == G - 1) return record_taps_ready();
+        return true;
+    };
+#endif
+
 #ifdef STRATA_WITH_LOOP
     // ---------------------------------------------------------------- pre(sidx, group): up to the ring
     auto pre = [&](size_t sidx, int grp) -> bool {
@@ -3001,6 +3034,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             const int64_t nt = (int64_t) tap_layers_.size();
             strata::kernels::df2_tap_rows(mixed_ + (size_t) tb * N, tap_dev_ + ((size_t) tb * nt + (size_t) tap_slot_[(size_t) l]) * N,
                                           nt * N, N, 1, n, cs);
+#ifdef STRATA_VERIFY_TAPS_READY
+            if (!tap_written(l, grp)) return false;
+#endif
         }
 #endif
         {   // measurement only: STRATA_DUMMY_NODES=k adds k empty kernel nodes per layer (what one node costs in a window)
@@ -5706,6 +5742,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 hc_mean_streams(tap_scratch_, tap_dev_ + ((size_t) t * nt + (size_t) tap_slot_[(size_t) l]) * N, N, (int) HC, cs);
             }
 #endif
+#ifdef STRATA_VERIFY_TAPS_READY
+            if (!tap_written(l, grp)) return false;
+#endif
         }
 #ifdef STRATA_WITH_LOOP
         // the model's final step: the head reads the materialized rows (a core ending at the last layer runs its
@@ -5776,13 +5815,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         copy_from_mapped(hout + (size_t) T * (HC + 1) * N, inj2_, (int64_t) T * HC, cs);
         return true;
     }
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
-    if (taps_ready_ev_ != nullptr && tap_on_ && !batch_rec_ && !tree_rec_ && T <= kVerifyMaxT) {
-        if (cudaEventRecordWithFlags(taps_ready_ev_, cs, cudaEventRecordExternal) != cudaSuccess) {
-            err = "verify: record taps_ready_ev_";
-            return false;
-        }
-    }
+#ifdef STRATA_VERIFY_TAPS_READY
+    if (!record_taps_ready()) return false;   // loop schedules and any window that didn't signal at a tap
 #endif
 
     // ---- the head, T columns, and the argmax of each.  The final mixer and the head matvec take at most
@@ -7181,7 +7215,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 #else
         (void) cudaStreamQuery(cs_);
 #endif
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+#ifdef STRATA_VERIFY_TAPS_READY
         if (taps_launch_cb_ && taps_ready_ev_ != nullptr && tap_on_ && !batch_rec_ && !has_active_tree() && T <= kVerifyMaxT
 #if defined(STRATA_VERIFY_HGL)
             && !threaded_launch

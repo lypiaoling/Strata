@@ -20,6 +20,9 @@
 // The weight types' dot products, the activation quantizers and the row geometry: the Strata quant layer (STRATA_OWN_CPU_QUANT, the default build, no
 // ggml-cpu in the pool) or, as before, ggml-cpu's type traits (pool_quant.hpp).
 #include "strata/kernels/cpu/pool_quant.hpp"
+#if defined(STRATA_OWN_CPU_QUANT)
+#include "strata/quant/iq4_xs_avx2.hpp"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -35,6 +38,22 @@ namespace strata::kernels::cpu {
 namespace {
 
 using namespace pq;   // Tr, traits(), row_size_of(), blck_size_of(), flavour_*(), layer_init(), kTQ8_0 ... (pool_quant.hpp)
+
+#if defined(STRATA_OWN_CPU_QUANT)
+// Resolve the one- and four-row dots together. Only AVX2 IQ4_XS consumes paired
+// activations, and the same packing serves gate, up, x4 groups and trailing rows.
+sq::avx2::RowDots row_dots(int type, int n, const void* const* acts, int nt, bool allow_x4) {
+    static const int mode = sq::dot_x4_mode(std::getenv("STRATA_DOT_X4"), std::getenv("STRATA_NO_DOT_X4"));
+    const sq::DotKernel* one = traits(type).k;
+    const sq::DotX4Kernel* four = allow_x4 && sq::dot_x4_enabled(mode, nt)
+        ? sq::dot_x4_kernel((sq::Type)type, sq::Arith::Avx2) : nullptr;
+#if defined(__x86_64__) || defined(_M_X64)
+    if (type == (int)sq::Type::IQ4_XS && one->isa == sq::Isa::Avx2 && (!four || four->isa == sq::Isa::Avx2))
+        return sq::avx2::prepare_iq4_xs(n, acts, nt, four != nullptr);
+#endif
+    return {one->fn, four ? four->fn : nullptr, acts};
+}
+#endif
 
 // Do the trellis rows take Strata's own kernels (tq_cpu.hpp)?  Always, unless STRATA_NO_TQ_KERNELS=1 asks for ggml-cpu's
 // vec_dot AND this ggml has the type (the agentionai fork; an upstream ggml does not, and must never be asked about it).
@@ -855,13 +874,11 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         nvfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, act, nt, ff, r0, r1, sg, su);
         return;
     }
-    const Tr dot = traits(f.gu_type);
 #if defined(STRATA_OWN_CPU_QUANT)
-    static const int x4_mode = strata::quant::dot_x4_mode(std::getenv("STRATA_DOT_X4"), std::getenv("STRATA_NO_DOT_X4"));   // 0.2.23: on from 2 tokens, off for 1 (dot_x4_policy.hpp; #6552, #7075)
-    const strata::quant::DotX4Kernel* x4 =
-        (strata::quant::dot_x4_enabled(x4_mode, nt) && (Arithmetic == NativeArithmetic::Default || flavour_avx2()))
-            ? strata::quant::dot_x4_kernel((strata::quant::Type) f.gu_type, strata::quant::Arith::Avx2)
-            : nullptr;
+    const auto dot = row_dots(f.gu_type, n, act, nt, Arithmetic == NativeArithmetic::Default || flavour_avx2());
+    act = dot.acts;
+#else
+    const Tr dot = traits(f.gu_type);
 #endif
     // BW-G: the weights a few rows ahead are requested while this row is computed (row_prefetch.hpp); the same bits
     const int pf_rows = row_pf_bytes() > 0 ? (int) ((size_t) (row_pf_bytes() + (int) f.gu_row - 1) / f.gu_row) : 0;
@@ -873,7 +890,7 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         }
     int r = r0;
 #if defined(STRATA_OWN_CPU_QUANT)
-    if (x4 != nullptr) {
+    if (dot.x4 != nullptr) {
         for (; r + 4 <= r1; r += 4) {
             const uint8_t* gr = blob + (size_t) r * f.gu_row;
             const uint8_t* ur = blob + f.up_off + (size_t) r * f.gu_row;
@@ -884,8 +901,8 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
             }
             for (int t = 0; t < nt; ++t) {
                 float g4[4], u4[4];
-                x4->fn(n, g4, gr, f.gu_row, act[t]);
-                x4->fn(n, u4, ur, f.gu_row, act[t]);
+                dot.x4(n, g4, gr, f.gu_row, act[t]);
+                dot.x4(n, u4, ur, f.gu_row, act[t]);
                 for (int k = 0; k < 4; ++k) {
                     const float gs = g4[k] * sg;
                     const float us = u4[k] * su;
@@ -1041,10 +1058,13 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         nvfp4_256_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1, sd);
         return;
     }
-    const Tr dot = traits(f.d_type);
 #if defined(STRATA_OWN_CPU_QUANT)
-    // Bit-exact multi-token down rows (e.g., IQ3_S): decodes each weight block once per 4-token tile (1.5x-2.0x over 1-token opt, 2.8x-3.8x over baseline).
-    if (nt >= 2 && (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
+    // Bit-exact multi-token down rows: Q4_K shares a block across up to eight tokens, IQ3_S across four.
+    static const bool dot_x4_req = std::getenv("STRATA_DOT_X4") != nullptr && std::atoi(std::getenv("STRATA_DOT_X4")) != 0;
+    static const bool no_q4k_mt = std::getenv("STRATA_NO_Q4K_MT") != nullptr && std::atoi(std::getenv("STRATA_NO_Q4K_MT")) != 0;
+    if (nt >= 2 && !dot_x4_req && !no_q4k_mt &&
+        (Arithmetic == NativeArithmetic::Default || (flavour_avx2() && !flavour_avx512())) &&
+        !(cpu_avx512_ok() && std::getenv("STRATA_NO_AVX512") == nullptr)) {
         if (const strata::quant::DotMtKernel* mt =
                 strata::quant::dot_mt_kernel((strata::quant::Type) f.d_type, strata::quant::Arith::Avx2)) {
             mt->fn(n, blob + f.down_off, f.d_row, hq, nt, out, r0, r1, sd);
@@ -1058,11 +1078,10 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         iq256x_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
-    static const int x4_mode = strata::quant::dot_x4_mode(std::getenv("STRATA_DOT_X4"), std::getenv("STRATA_NO_DOT_X4"));   // see native_gu_rows_impl
-    const strata::quant::DotX4Kernel* x4 =
-        (strata::quant::dot_x4_enabled(x4_mode, nt) && (Arithmetic == NativeArithmetic::Default || flavour_avx2()))
-            ? strata::quant::dot_x4_kernel((strata::quant::Type) f.d_type, strata::quant::Arith::Avx2)
-            : nullptr;
+    const auto dot = row_dots(f.d_type, n, hq, nt, Arithmetic == NativeArithmetic::Default || flavour_avx2());
+    hq = dot.acts;
+#else
+    const Tr dot = traits(f.d_type);
 #endif
     const int pf_rows = row_pf_bytes() > 0 ? (int) ((size_t) (row_pf_bytes() + (int) f.d_row - 1) / f.d_row) : 0;
     const int pf_hint = row_pf_hint();
@@ -1071,7 +1090,7 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
             row_prefetch_range(blob + f.down_off + (size_t) (r0 + k) * f.d_row, f.d_row, pf_hint);
     int r = r0;
 #if defined(STRATA_OWN_CPU_QUANT)
-    if (x4 != nullptr) {
+    if (dot.x4 != nullptr) {
         for (; r + 4 <= r1; r += 4) {
             const uint8_t* dr = blob + f.down_off + (size_t) r * f.d_row;
             if (pf_rows > 0 && r + pf_rows < r1) {
@@ -1080,7 +1099,7 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
             }
             for (int t = 0; t < nt; ++t) {
                 float s4[4];
-                x4->fn(n, s4, dr, f.d_row, hq[t]);
+                dot.x4(n, s4, dr, f.d_row, hq[t]);
                 for (int k = 0; k < 4; ++k) out[t][r + k] = s4[k] * sd;
             }
         }
