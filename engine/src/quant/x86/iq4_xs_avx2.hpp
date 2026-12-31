@@ -3,6 +3,7 @@
 
 #include <immintrin.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -81,6 +82,11 @@ inline __m256i products(__m256i w, __m256i a) {
     return _mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(a, w));
 }
 
+inline void accumulate(Pair& sum, const Weights& w, const Pair& a) {
+    sum.lo = _mm256_add_epi32(sum.lo, _mm256_madd_epi16(products(w.lo, a.lo), w.scale));
+    sum.hi = _mm256_add_epi32(sum.hi, _mm256_madd_epi16(products(w.hi, a.hi), w.scale));
+}
+
 // Merge even and odd groups while still in int32. Positions 0..15 give lanes 0..3,
 // positions 16..31 give lanes 4..7, exactly as in the unpaired dot.
 inline __m256i lanes(__m256i lo, __m256i hi) {
@@ -88,6 +94,55 @@ inline __m256i lanes(__m256i lo, __m256i hi) {
     // Opposite operand order keeps Clang from turning the two adds into a cross-lane permute.
     const __m128i b = _mm_add_epi32(_mm256_extracti128_si256(hi, 1), _mm256_castsi256_si128(hi));
     return _mm256_inserti128_si256(_mm256_castsi128_si256(a), b, 1);
+}
+
+// One gate row and one up row share each pair of Q8_K loads. Keep the two
+// halves of each dot separate until all four pairs have accumulated in int32.
+inline void gate_up_lanes(const uint8_t* gate, const uint8_t* up, const Block& aq, __m256i table,
+                          __m256i& gate_lanes, __m256i& up_lanes) {
+    const __m256i gs = scales(gate), us = scales(up);
+    Pair g = {}, u = {};
+    for (int k = 0; k < 4; ++k) {
+        const Pair a = aq.pair[k];
+        accumulate(g, decode(gate, k, table, gs), a);
+        // Keep the loads interleaved even after unrolling. Without this compiler
+        // barrier Clang does all of gate first and spills the shared activations.
+        std::atomic_signal_fence(std::memory_order_acq_rel);
+        accumulate(u, decode(up, k, table, us), a);
+    }
+    gate_lanes = lanes(g.lo, g.hi);
+    up_lanes = lanes(u.lo, u.hi);
+}
+
+struct GateUpAcc {
+    __m256 gate, up;
+};
+
+// Leave the final reduction to the caller: the ordinary IQ rows and the
+// singleton dot have different float trees.
+template <class Prefetch>
+inline GateUpAcc gate_up(int nb, const uint8_t* gate, const uint8_t* up, const uint8_t* y,
+                         const Block* qs, Prefetch ahead) {
+    const __m256i table = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)kvalues_iq4nl));
+    GateUpAcc acc = {};
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* gb = gate + (size_t)i * sizeof(block_iq4_xs);
+        const uint8_t* ub = up + (size_t)i * sizeof(block_iq4_xs);
+        ahead(gb);
+        ahead(ub);
+        __m256i gl, ul;
+        gate_up_lanes(gb, ub, qs[i], table, gl, ul);
+        uint16_t dg, du;
+        float da;
+        std::memcpy(&dg, gb, sizeof dg);
+        std::memcpy(&du, ub, sizeof du);
+        std::memcpy(&da, y + (size_t)i * sizeof(block_q8_K), sizeof da);
+        const __m128i dh = _mm_insert_epi16(_mm_cvtsi32_si128(dg), du, 1);
+        const __m128 d = _mm_mul_ps(_mm_cvtph_ps(dh), _mm_set1_ps(da));
+        acc.gate = _mm256_fmadd_ps(_mm256_broadcastss_ps(d), _mm256_cvtepi32_ps(gl), acc.gate);
+        acc.up = _mm256_fmadd_ps(_mm256_broadcastss_ps(_mm_movehdup_ps(d)), _mm256_cvtepi32_ps(ul), acc.up);
+    }
+    return acc;
 }
 
 }  // namespace strata::quant::avx2::iq4

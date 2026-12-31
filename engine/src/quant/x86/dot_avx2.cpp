@@ -29,6 +29,9 @@
 #include "strata/quant/dot.hpp"
 #include "strata/quant/iq4_xs_avx2.hpp"
 
+#include <atomic>
+#include <cstddef>
+
 #if defined(__GNUC__) || defined(__clang__)
 #define D2_UNROLL4 _Pragma("GCC unroll 4")
 #define D2_UNROLL8 _Pragma("GCC unroll 8")
@@ -79,15 +82,19 @@ inline void prefetch2(const uint8_t* p) {
 inline void prefetch2(const uint8_t*) {}
 #endif
 
-// Q4_K / Q5_K 6-bit scales and mins of a block (12 bytes at s12). Returns mins as 8 x uint32 in YMM and writes scales as 8 x int16 in XMM (no stack store-forwarding stall).
-inline __m256i unpack_scales_mins_reg(const uint8_t* s12, __m128i& sc16) {
+// Q4_K / Q5_K: return the eight min bytes and expand the scales to eight words.
+inline __m128i unpack_scales_mins(const uint8_t* s12, __m128i& sc16) {
     const uint32_t u0 = ld32(s12), u1 = ld32(s12 + 4), u2 = ld32(s12 + 8);
     const uint32_t sc_lo = u0 & 0x3f3f3f3fu;
     const uint32_t m_lo = u1 & 0x3f3f3f3fu;
     const uint32_t sc_hi = (u2 & 0x0f0f0f0fu) | (((u0 >> 6) & 0x03030303u) << 4);
     const uint32_t m_hi = ((u2 >> 4) & 0x0f0f0f0fu) | (((u1 >> 6) & 0x03030303u) << 4);
     sc16 = _mm_cvtepu8_epi16(_mm_cvtsi64_si128((long long)((uint64_t)sc_lo | ((uint64_t)sc_hi << 32))));
-    return _mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)((uint64_t)m_lo | ((uint64_t)m_hi << 32))));
+    return _mm_cvtsi64_si128((long long)((uint64_t)m_lo | ((uint64_t)m_hi << 32)));
+}
+
+inline __m256i unpack_scales_mins_reg(const uint8_t* s12, __m128i& sc16) {
+    return _mm256_cvtepu8_epi32(unpack_scales_mins(s12, sc16));
 }
 
 template <int J>
@@ -111,8 +118,6 @@ inline float tree4_even(__m256 v) {
     const __m128 a = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));   // lanes 0+4, 1+5, 2+6, 3+7
     return _mm_cvtss_f32(_mm_add_ss(a, _mm_movehl_ps(a, a)));                              // (0+4) + (2+6)
 }
-
-inline __m256i bcast16p(const uint32_t* p) { return _mm256_set1_epi32((int)*p); }
 
 // ============================================================================================================================================
 // Q8_0 x Q8_0 : 34-byte blocks of 32 elements
@@ -223,20 +228,24 @@ inline __m256i q6_K_lanes(const uint8_t* xb, const uint8_t* yb) {
 inline __m256i iq4_xs_lanes(const uint8_t* xb, const iq4::Block& aq) {
     const __m256i table = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)kvalues_iq4nl));
     const __m256i sc = iq4::scales(xb);
-    __m256i lo = _mm256_setzero_si256(), hi = _mm256_setzero_si256();
+    iq4::Pair sum = {};
     D2_UNROLL4
-    for (int k = 0; k < 4; ++k) {
-        const auto w = iq4::decode(xb, k, table, sc);
-        lo = _mm256_add_epi32(lo, _mm256_madd_epi16(iq4::products(w.lo, aq.pair[k].lo), w.scale));
-        hi = _mm256_add_epi32(hi, _mm256_madd_epi16(iq4::products(w.hi, aq.pair[k].hi), w.scale));
-    }
-    return iq4::lanes(lo, hi);
+    for (int k = 0; k < 4; ++k)
+        iq4::accumulate(sum, iq4::decode(xb, k, table, sc), aq.pair[k]);
+    return iq4::lanes(sum.lo, sum.hi);
 }
 
 struct Iq4Act {
     const uint8_t* y;
     const iq4::Block* qs;
 };
+
+GateUp iq4_xs_gu(int n, const uint8_t* gate, const uint8_t* up, const void* a) {
+    const auto* act = (const Iq4Act*)a;
+    const auto acc = iq4::gate_up(n / QK_K, gate, up, act->y, act->qs,
+                                  [](const uint8_t* b) { prefetch2(b + 3 * sizeof(block_iq4_xs)); });
+    return {tree8(acc.gate), tree8(acc.up)};
+}
 
 // The row-range caller prepares qs once. A standalone DotFn or DotX4Fn only
 // has a standard Q8_K row, so form the pairs on load, once per block for all R rows.
@@ -304,25 +313,95 @@ void dot_q8_0_q8_0_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_ba
 }
 
 namespace d2_ {
-// The same block step for one row, x4 and multi-token rows. Never combine
-// the min and main sums until their separate float trees have both finished.
+// The main integer lanes are identical for one row, x4 and multi-token rows.
 template <int NT>
-inline void q4_K_block(const uint8_t* xb, const uint8_t* const* y, size_t yoff, __m256* acc, __m256* accm) {
-    __m128i sc16;
-    const __m256i m = unpack_scales_mins_reg(xb + 4, sc16);
-    __m256i s0[NT] = {}, s1[NT] = {};
+inline void q4_K_lanes(const uint8_t* xb, __m128i sc16, const uint8_t* const* y, size_t yoff, __m256i (&s0)[NT]) {
+    __m256i s1[NT] = {};
     q4_pair<0>(xb + 16, sc16, y, yoff, s0, s1);
     q4_pair<1>(xb + 16, sc16, y, yoff, s0, s1);
     q4_pair<2>(xb + 16, sc16, y, yoff, s0, s1);
     q4_pair<3>(xb + 16, sc16, y, yoff, s0, s1);
+    if constexpr (NT <= 2)
+        for (int t = 0; t < NT; ++t) s0[t] = _mm256_add_epi32(s0[t], s1[t]);
+}
+
+// B[j] = bsums[2*j] + bsums[2*j+1], with the same int16 wrap as min_products.
+inline __m128i q4_K_bsums(const uint8_t* yb) {
+    const uint8_t* p = yb + offsetof(block_q8_K, bsums);
+    return _mm_hadd_epi16(_mm_loadu_si128((const __m128i*)p), _mm_loadu_si128((const __m128i*)(p + 16)));
+}
+
+template <bool Unrolled = false>
+inline void q4_K_one_block(const uint8_t* xb, const uint8_t* yb, __m128i sums, __m256& acc, __m128& accm) {
+    // Convert dw and dm together. Finish the min step before the nibble decode
+    // so neither the min vector nor the bsums need a register across all four pairs.
+    const __m128 d = _mm_mul_ps(_mm_cvtph_ps(_mm_cvtsi32_si128((int)ld32(xb))), _mm_set1_ps(ldf(yb)));
+    __m128i sc16;
+    const __m128i m = _mm_cvtepu8_epi16(unpack_scales_mins(xb + 4, sc16));
+#ifndef D2_NO_MIN
+    const __m128i mins = _mm_madd_epi16(m, sums);  // old even lanes 0,2,4,6 in order
+    accm = _mm_fmadd_ps(_mm_shuffle_ps(d, d, _MM_SHUFFLE(1, 1, 1, 1)), _mm_cvtepi32_ps(mins), accm);
+#endif
+    // Compiler barriers only: keep the loads of the unrolled blocks in short
+    // groups. Otherwise Clang schedules both decodes together and spills YMMs.
+    if constexpr (Unrolled) std::atomic_signal_fence(std::memory_order_acq_rel);
+    __m256i lanes[1] = {};
+    q4_K_lanes(xb, sc16, &yb, 0, lanes);
+    acc = _mm256_fmadd_ps(_mm256_broadcastss_ps(d), _mm256_cvtepi32_ps(lanes[0]), acc);
+}
+
+// n_ff = 512: both sets of eight sums fit in registers for the whole range.
+inline void q4_K_rows_2(const uint8_t* w, size_t row_bytes, const uint8_t* y,
+                        float* out, int r0, int r1, float scale) {
+    const uint8_t* y1 = y + sizeof(block_q8_K);
+    const __m128i b0 = q4_K_bsums(y), b1 = q4_K_bsums(y1);
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = w + (size_t)r * row_bytes;
+        prefetch2(row + 3 * sizeof(block_q4_K));
+        prefetch2(row + 4 * sizeof(block_q4_K));
+        __m256 acc = _mm256_setzero_ps();
+        __m128 accm = _mm_setzero_ps();
+        q4_K_one_block<true>(row, y, b0, acc, accm);
+        std::atomic_signal_fence(std::memory_order_acq_rel);
+        q4_K_one_block<true>(row + sizeof(block_q4_K), y1, b1, acc, accm);
+        out[r] = (tree8(acc) - tree4(accm)) * scale;
+    }
+}
+
+inline void q4_K_one_rows(int nb, const uint8_t* w, size_t row_bytes, const uint8_t* y,
+                          float* out, int r0, int r1, float scale) {
+    if (r0 >= r1) return;
+    if (nb == 2) return q4_K_rows_2(w, row_bytes, y, out, r0, r1, scale);
+    struct Sums { __m128i b; };
+    static thread_local std::vector<Sums> sums;
+    if ((int)sums.size() < nb) sums.resize(nb);
+    for (int i = 0; i < nb; ++i) sums[i].b = q4_K_bsums(y + (size_t)i * sizeof(block_q8_K));
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = w + (size_t)r * row_bytes;
+        __m256 acc = _mm256_setzero_ps();
+        __m128 accm = _mm_setzero_ps();
+        for (int i = 0; i < nb; ++i) {
+            const uint8_t* xb = row + (size_t)i * sizeof(block_q4_K);
+            prefetch2(xb + 3 * sizeof(block_q4_K));
+            q4_K_one_block(xb, y + (size_t)i * sizeof(block_q8_K), sums[i].b, acc, accm);
+        }
+        out[r] = (tree8(acc) - tree4(accm)) * scale;
+    }
+}
+
+template <int NT>
+inline void q4_K_block(const uint8_t* xb, const uint8_t* const* y, size_t yoff, __m256* acc, __m256* accm) {
+    __m128i sc16;
+    const __m256i m = unpack_scales_mins_reg(xb + 4, sc16);
+    __m256i s0[NT] = {};
+    q4_K_lanes(xb, sc16, y, yoff, s0);
     const float dw = h2f(ld16(xb)), dm = h2f(ld16(xb + 2));
     for (int t = 0; t < NT; ++t) {
         const uint8_t* yb = y[t] + yoff;
         const float da = ldf(yb);
-        if constexpr (NT <= 2) s0[t] = _mm256_add_epi32(s0[t], s1[t]);
         acc[t] = acc_step(acc[t], dw * da, s0[t]);
 #ifndef D2_NO_MIN
-        accm[t] = acc_step(accm[t], dm * da, min_lanes4(m, yb + 260));
+        accm[t] = acc_step(accm[t], dm * da, min_lanes4(m, yb + offsetof(block_q8_K, bsums)));
 #endif
     }
 }
@@ -348,28 +427,31 @@ void q4_K_mt_rows(int nb, const uint8_t* w, size_t row_bytes, const void* const*
 void dot_q4_K_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
     const uint8_t* x = (const uint8_t*)vx;
     const uint8_t* y = (const uint8_t*)vy;
-    const int nb = n / 256;
+    const int nb = n / QK_K;
     __m256 acc = _mm256_setzero_ps();
-    __m256 accm = _mm256_setzero_ps();
+    __m128 accm = _mm_setzero_ps();
     for (int i = 0; i < nb; ++i) {
-        d2_::prefetch2(x + (size_t)(i + 3) * 144);
-        d2_::q4_K_block<1>(x + (size_t)i * 144, &y, (size_t)i * 292, &acc, &accm);
+        const uint8_t* xb = x + (size_t)i * sizeof(block_q4_K);
+        const uint8_t* yb = y + (size_t)i * sizeof(block_q8_K);
+        d2_::prefetch2(xb + 3 * sizeof(block_q4_K));
+        d2_::q4_K_one_block(xb, yb, d2_::q4_K_bsums(yb), acc, accm);
     }
-    *s = d2_::tree8(acc) - d2_::tree4_even(accm);
+    *s = d2_::tree8(acc) - d2_::tree4(accm);
 }
 
 void dot_q4_K_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes, const void* STRATA_RESTRICT a) {
     const uint8_t* y = (const uint8_t*)a;
     const uint8_t* w0 = (const uint8_t*)w_base;
-    const int nb = n / 256;
+    const int nb = n / QK_K;
     __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
     __m256 accm[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
     for (int i = 0; i < nb; ++i) {
-        const uint8_t* yb = y + (size_t)i * 292;
+        const uint8_t* yb = y + (size_t)i * sizeof(block_q8_K);
         D2_UNROLL4
         for (int r = 0; r < 4; ++r) {
-            d2_::prefetch2(w0 + r * row_bytes + (size_t)(i + 2) * 144);
-            d2_::q4_K_block<1>(w0 + r * row_bytes + (size_t)i * 144, &yb, 0, &acc[r], &accm[r]);
+            const uint8_t* xb = w0 + r * row_bytes + (size_t)i * sizeof(block_q4_K);
+            d2_::prefetch2(xb + 2 * sizeof(block_q4_K));
+            d2_::q4_K_block<1>(xb, &yb, 0, &acc[r], &accm[r]);
         }
     }
     for (int r = 0; r < 4; ++r) out[r] = d2_::tree8(acc[r]) - d2_::tree4_even(accm[r]);
@@ -386,7 +468,7 @@ void dot_q4_K_q8_K_mt_avx2(int n, const void* w_base, size_t row_bytes, const vo
         nt -= 8;
     }
     switch (nt) {
-        case 1: d2_::q4_K_mt_rows<1>(nb, w, row_bytes, acts, out, r0, r1, scale); break;
+        case 1: d2_::q4_K_one_rows(nb, w, row_bytes, (const uint8_t*)acts[0], out[0], r0, r1, scale); break;
         case 2: d2_::q4_K_mt_rows<2>(nb, w, row_bytes, acts, out, r0, r1, scale); break;
         case 3: d2_::q4_K_mt_rows<3>(nb, w, row_bytes, acts, out, r0, r1, scale); break;
         case 4: d2_::q4_K_mt_rows<4>(nb, w, row_bytes, acts, out, r0, r1, scale); break;
@@ -480,7 +562,7 @@ RowDots prepare_iq4_xs(int n, const void* const* acts, int nt, bool x4) {
     const DotX4Fn four = [](int n, float* s, const void* w, size_t rb, const void* a) {
         d2_::iq4_xs_dot<4, true>(n, s, (const uint8_t*)w, rb, a);
     };
-    return {one, x4 ? four : nullptr, inputs.data()};
+    return {one, x4 ? four : nullptr, inputs.data(), nt == 1 ? d2_::iq4_xs_gu : nullptr};
 }
 
 namespace d2_ {

@@ -134,7 +134,11 @@ public:
                                           const ImageKey* req_imgs, size_t req_n_imgs) noexcept;
     /// `*cold` is also set when some of the window's rows could not be rebuilt (never logged).
     bool begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold,
+#if defined(STRATA_GPU_METAL)
                        const ImageKey* imgs = nullptr, size_t n_imgs = 0);
+#else
+                       const ImageKey* imgs = nullptr, size_t n_imgs = 0, uint64_t lora_key = 0);
+#endif
     /// RING LOG (STRATA_DF2_RING_LOG=0 turns it off, which restores the pre-log behaviour for A/Bs).  Every context update copies the activation rows the K/V of all
     /// layers are computed from (the int8 codes and block scales after hidden_norm)
     /// into a host log of the lineage; a rebuild runs the layers' K/V projections, norms, rope and ring writes over the logged rows, with the same kernels, so the
@@ -460,6 +464,7 @@ private:
     static constexpr int kLogChunk = 256;   ///< positions per log chunk (allocated on first use: a window logged near the end of a long prompt costs 8 chunks)
     struct LogChunk { std::vector<int8_t> q; std::vector<float> d; std::vector<uint8_t> ok; };   ///< codes [kLogChunk][N_], scales [kLogChunk][N_ / 32], row logged
     struct Lineage {
+        uint64_t lora_key = 0;                            ///< adapter weights and scales that produced these rows
         std::vector<int32_t> hist;                        ///< the token of every position the ring was filled for (serve)
         std::vector<ImageKey> imgs;                       ///< sorted image keys (pos, hash) for multimodal prefix disambiguation (#10884)
         std::vector<std::shared_ptr<LogChunk>> chunks;    ///< the activation rows by position / 256 (copy on write: a stashed copy shares them)

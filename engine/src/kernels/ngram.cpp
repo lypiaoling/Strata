@@ -839,6 +839,10 @@ bool PleTable::unlock() {
     strata::platform::unlock_resident((void*) impl_->data, bytes);
     strata::platform::trim_resident((void*) impl_->data, bytes);   // the callers want the RAM back, not only the lock (#8918)
     impl_->locked = false;
+    impl_->faulted = false;   // trimmed pages may need OS read-ahead again
+#if defined(_WIN32)
+    impl_->clear_hints();
+#endif
     return true;
 }
 const char* PleTable::format() const { return impl_->fmt->name; }

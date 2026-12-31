@@ -40,8 +40,8 @@ namespace {
 using namespace pq;   // Tr, traits(), row_size_of(), blck_size_of(), flavour_*(), layer_init(), kTQ8_0 ... (pool_quant.hpp)
 
 #if defined(STRATA_OWN_CPU_QUANT)
-// Resolve the one- and four-row dots together. Only AVX2 IQ4_XS consumes paired
-// activations, and the same packing serves gate, up, x4 groups and trailing rows.
+// Only AVX2 IQ4_XS consumes paired activations. The same packing serves the
+// single-token gate/up dot, x4 groups and trailing rows.
 sq::avx2::RowDots row_dots(int type, int n, const void* const* acts, int nt, bool allow_x4) {
     static const int mode = sq::dot_x4_mode(std::getenv("STRATA_DOT_X4"), std::getenv("STRATA_NO_DOT_X4"));
     const sq::DotKernel* one = traits(type).k;
@@ -684,6 +684,7 @@ int native_gu_mt_min(int gu_type) {
 template <NativeArithmetic Arithmetic>
 void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+    if (nt <= 0 || r0 >= r1) return;
 #if defined(STRATA_HAVE_Q4S)
     if (f.gu_type == strata::core::kNativeTypeQ4s) {   // a blob with its 256-B Q4S header in front (q4s_cpu.cpp)
         strata::core::Q4sBlobHeader hdr{};
@@ -926,8 +927,17 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
             // (OWN-2N2: 2% of the Spark's gate/up time with the quant layer's 4-argument dot).  A volatile access is never
             // paired.  The same arithmetic, the same bits.
             float g = 0.f, u = 0.f;
-            dot.dot(n, &g, gr, act[t]);
-            dot.dot(n, &u, ur, act[t]);
+#if defined(STRATA_OWN_CPU_QUANT) && (defined(__x86_64__) || defined(_M_X64))
+            if (dot.gu) {
+                const auto gu = dot.gu(n, gr, ur, act[t]);
+                g = gu.gate;
+                u = gu.up;
+            } else
+#endif
+            {
+                dot.dot(n, &g, gr, act[t]);
+                dot.dot(n, &u, ur, act[t]);
+            }
 #if defined(__aarch64__) || defined(_M_ARM64)
             const float gs = *static_cast<volatile const float*>(&g) * sg;
             const float us = *static_cast<volatile const float*>(&u) * su;
@@ -943,6 +953,7 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
 template <NativeArithmetic Arithmetic>
 void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
+    if (nt <= 0 || r0 >= r1) return;
 #if defined(STRATA_HAVE_Q4S)
     if (f.d_type == strata::core::kNativeTypeQ4s) {
         strata::core::Q4sBlobHeader hdr{};
@@ -1059,10 +1070,13 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
         return;
     }
 #if defined(STRATA_OWN_CPU_QUANT)
-    // Bit-exact multi-token down rows: Q4_K shares a block across up to eight tokens, IQ3_S across four.
+    // Q4_K also reuses the activation sums across rows at one token. Keep the
+    // one-row AVX-512 dot on VNNI CPUs, including those without VBMI.
     static const bool dot_x4_req = std::getenv("STRATA_DOT_X4") != nullptr && std::atoi(std::getenv("STRATA_DOT_X4")) != 0;
     static const bool no_q4k_mt = std::getenv("STRATA_NO_Q4K_MT") != nullptr && std::atoi(std::getenv("STRATA_NO_Q4K_MT")) != 0;
-    if (nt >= 2 && !dot_x4_req && !no_q4k_mt &&
+    const bool q4k = f.d_type == (int)sq::Type::Q4_K;
+    const bool q4k_one = nt == 1 && q4k && sq::best_isa() == sq::Isa::Avx2;
+    if ((nt >= 2 || q4k_one) && !dot_x4_req && !(q4k && no_q4k_mt) &&
         (Arithmetic == NativeArithmetic::Default || (flavour_avx2() && !flavour_avx512())) &&
         !(cpu_avx512_ok() && std::getenv("STRATA_NO_AVX512") == nullptr)) {
         if (const strata::quant::DotMtKernel* mt =

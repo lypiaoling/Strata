@@ -333,9 +333,13 @@ private:
     /// per_worker: one task per worker, task j on worker j (the static slices), none on the host
     void run_phase(int mode, int n_tasks, bool per_worker = false);
     void prefetch_task(int j);
-    void native_rows(int e, int r0, int r1);
+    bool prefetch_cancelled() const {
+        return stop_.load(std::memory_order_acquire) || pf_abort_.load(std::memory_order_acquire);
+    }
+    void native_rows(int e, int r0, int r1, bool gu);
     bool static_slices_ = false;
-    bool per_worker_ = false;      // this batch's tasks are per worker (written before the publish, read after it)
+    // A late worker must match its epoch before taking a static task. The sentinel is outside the 32-bit epoch range.
+    std::atomic<uint64_t> per_worker_epoch_{UINT64_MAX};
     bool pf_inflight_ = false;     // a prefetch batch was published and has not been waited for (host only)
     uint32_t pf_epoch_ = 0;        // that batch's epoch (host only)
     // The epoch each worker last FINISHED a batch for (written by the worker before it re-parks).  A worker that sleeps through a batch still counts as parked, so "all parked" does not
@@ -351,7 +355,7 @@ private:
     /// Claim the next job of batch `epoch`, or -1 (that batch is exhausted, or it is not the current one).
     int claim(uint32_t epoch);
     /// Publish the batch whose description the caller has just written: reset `done`, then `head`, then the epoch.
-    uint32_t begin_batch(int n);
+    uint32_t begin_batch(int mode, int n, bool per_worker = false);
     /// The host's waits, bounded by `kStall`.
     void wait_parked(const char* what);
     void wait_done(int n);
@@ -408,7 +412,7 @@ private:
     std::vector<std::thread> threads_;
     std::vector<ExpertScratch> scratch_;   // one per worker: no allocation, no false sharing of the hot data
     // run_split state: mode 0 = whole experts, 1 = gate/up row parts, 2 = down row parts, 8 = generic parallel range
-    int mode_ = 0;
+    std::atomic<int> mode_{0};   // wake diagnostics and the watchdog can read this without a claim
     void (*range_fn_)(void*, int) = nullptr;
     void* range_ctx_ = nullptr;
     int parts_a_ = 1, parts_b_ = 1;
@@ -485,7 +489,7 @@ private:
     int64_t dg_calls_ = 0, dg_batches_ = 0, dg_phases_ = 0, dg_experts_ = 0, dg_entries_ = 0;
     int64_t dg_run_ns_ = 0, dg_wp_before_ns_ = 0, dg_phase_ns_ = 0, dg_wp_after_ns_ = 0, dg_quant_ns_ = 0;
     void diag_pool_print(const char* why);
-    bool numa_phase() const { return numa_n_ > 0 && (mode_ == 5 || mode_ == 6); }
+    bool numa_phase(int mode) const { return numa_n_ > 0 && (mode == 5 || mode == 6); }
     /// The claim of `claim()` on slice `slice`'s head: `base + i`, or -1.
     int claim_slice(uint32_t epoch, int slice);
     // Opt-in dual-CCD local work queues with work-stealing (STRATA_POOL_CCD_LOCAL=1, default OFF).

@@ -353,8 +353,17 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
     const auto* aq = TY == 23 ? iq4::prepare(act, NT, nb) : nullptr;
     float g[NT], u[NT];
     for (int r = r0; r < r1; ++r) {
-        row_dot_any<TY, NT, EX>(blob + (size_t) r * gu_row, nb, y, g, aux, aq);
-        row_dot_any<TY, NT, EX>(blob + up_off + (size_t) r * gu_row, nb, y, u, aux, aq);
+        const uint8_t* gr = blob + (size_t)r * gu_row;
+        if constexpr (TY == 23 && NT == 1 && !STRATA_ROWS_VNNI) {
+            const int pf = prefetch_distance();
+            const auto acc = iq4::gate_up(nb, gr, gr + up_off, (const uint8_t*)y[0], aq,
+                                          [pf](const uint8_t* b) { rows_ahead(b, pf); });
+            g[0] = EX ? ggml_hsum8(acc.gate) : hsum8(acc.gate);
+            u[0] = EX ? ggml_hsum8(acc.up) : hsum8(acc.up);
+        } else {
+            row_dot_any<TY, NT, EX>(gr, nb, y, g, aux, aq);
+            row_dot_any<TY, NT, EX>(gr + up_off, nb, y, u, aux, aq);
+        }
         for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
     }
 }
@@ -387,8 +396,6 @@ void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act,
 // per-token sign, and sum(w * q) = sum(w * (q + 128)) - 128 * sum(w) with the second sum made once per weight block (corr), so the
 // integer sums are exactly ggml's, lane for lane (no int16 overflow: |w| <= 62 for these grids, 255 * 62 * 2 < 32767).
 // A token costs, per 32 values, one maddubs, one madd and one add (the single-token form has a sign on top).
-constexpr int kWideTokens = 64;
-
 STRATA_ROWS_FN inline void wide_prep(const block_q8_K* y, int nb, uint8_t* u) {
     const __m256i flip = _mm256_set1_epi8((char) 0x80);
     for (int i = 0; i < nb; ++i)

@@ -913,6 +913,7 @@ private:
     float* m_cd_omega_ = nullptr;
 #endif
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
+    bool gather_ple_after_launch(const uint32_t* rows, int n, std::string& err);
     void stage_inputs(int T, const int32_t* tokens, int64_t pos0);
     bool staged_ = false;
     bool copy_used_ = false;
@@ -1007,6 +1008,11 @@ private:
     // fork b063c13 (STRATA_SIDE_MIXER=2): a second branch for the GDN gate projection and the QSA queries' chain
     cudaStream_t side2_ = nullptr;
     cudaEvent_t pfork_ = nullptr, pjoin_ = nullptr;
+    void note_destroy_error(cudaError_t status, const char* op);
+    void destroy_graph(cudaGraph_t graph);
+    void destroy_graph_exec(cudaGraphExec_t exec);
+    bool destroy_error_logged_ = false;
+    bool graph_oom_logged_ = false;
     bool capture_oom_ = false;          // the last capture's instantiate found no VRAM (prepare)
     cudaGraphExec_t commit_exec_ = nullptr;
 
@@ -1045,6 +1051,11 @@ private:
     bool tap_split_ = false;                      ///< STRATA_TAP_FILE on a layer split - this (first) stage gathers the chain's taps to the host
     std::vector<float> tap_split_host_;           ///< [max_t][all taps][n_embd]
     void tap_write(int T, const int32_t* tokens, int64_t pos0);
+#if !defined(STRATA_GPU_METAL)
+    // F3: shared per-device zero-copy mapped null-expert counter (O(1) post-sync check, 0 CUDA calls)
+    volatile uint32_t* h_null_hits_ = nullptr;
+    bool check_null_expert_hits(int T, int64_t pos0, std::string& err);
+#endif
     uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyMaxT * kNonfiniteBlocks flags
     int nf_row_ = -1;                                          ///< nonfinite_row()
     int64_t nf_pos_ = -1;                                      ///< nonfinite_pos()
