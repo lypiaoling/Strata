@@ -21464,9 +21464,6 @@ int main(int argc, char** argv) {
                 std::string ov_err;
                 if (df2.prepare_spec_ctx(ver.tap_dev(), ov_err) && ver.enable_taps_ready_event(ov_err)) {
                     df2_serve_overlap_ctx = true;
-                    ver.set_taps_launch_cb([&df2, ev = ver.taps_ready_event()](int T_win, int64_t pos0_win) {
-                        df2.spec_ctx_launch(ev, T_win, pos0_win);
-                    });
                     std::fprintf(stderr, "strata serve: STRATA_DF2_OVERLAP_CTX=1 active (speculative DFlash2 context overlapped, T<=%d)\n",
                                  strata::core::Dflash2Drafter::kSpecCtxMaxRows);
                 } else {
@@ -26194,6 +26191,14 @@ int main(int argc, char** argv) {
 #endif
             }
         }
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+        // Warm-up captures the event but reuses the taps without a draft to join the reader on cs2_.
+        if (df2_serve_overlap_ctx) {
+            ver.set_taps_launch_cb([&df2, ev = ver.taps_ready_event()](int T_win, int64_t pos0_win) {
+                df2.spec_ctx_launch(ev, T_win, pos0_win);
+            });
+        }
+#endif
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
         // #2409/#3350: create this thread's conversation copy stream now, while the card still has room for one.
         if (!o.serve || stages.empty()) {
@@ -38104,6 +38109,13 @@ int main(int argc, char** argv) {
             double keep_ms = 0;   // --draft auto: host time spent queueing the idle drafter's upkeep
             bool keep_pending = false;
             auto keep_sync = [&]() -> bool {   // the queued upkeep is done: the verifier may rewrite the taps / residual rows now
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+                // A skipped draft may have left the previous window's speculative reader in flight.
+                if (df2_serve_overlap_ctx) {
+                    df2.spec_ctx_cancel();
+                    if (df2.spec_ctx_timed_out()) { err = "DFlash2 speculative context drain timed out"; return false; }
+                }
+#endif
                 if (!keep_pending) return true;
                 keep_pending = false;
 #if defined(STRATA_HAVE_DFLASH2)
@@ -39156,7 +39168,6 @@ int main(int argc, char** argv) {
                  ((!o.draft_conf_set && strata::core::rtx30_q4_feature_fast("STRATA_RTX30_Q4_SPEC_EV", true)) ||
                   (strata::core::rtx30_q4_active() && ::strata::program::RuntimeConfig::value("STRATA_RTX30_Q4_SPEC_EV") != nullptr &&
                    ::strata::program::RuntimeConfig::value("STRATA_RTX30_Q4_SPEC_EV")[0] == '1')));
-            int64_t rtx30_prev_exp_misses = drive.d.experts;
             if (srv_rtx30_ev_on) {
                 srv_rtx30_ev.begin_request((int64_t) n_prompt, req_df2, !all_experts_resident && !strata::core::rtx30_q4_resident_card());
             }
@@ -40927,6 +40938,11 @@ int main(int argc, char** argv) {
                     for (int i = 0; i < T; ++i) { d_rows[i] = direct_slot; d_pos[i] = p + i; }
                     return ver.run_slot_rows(d_rows, T, window.data(), d_pos, decode_pool_fn, win_pool_user, outv.data(), err);
                 };
+#ifdef STRATA_RTX30_CUDA
+                // CPU expert jobs and PCIe fetches accumulate across windows. Snapshot each verify attempt
+                // so an untimed window or a failed wider attempt cannot contribute to this width's cost.
+                auto rtx30_prev_verify = dec_snap();
+#endif
                 if (indexed) {
                     run_ok = verify_direct();
                 } else {
@@ -40949,6 +40965,7 @@ int main(int argc, char** argv) {
                     policy.disable(T + 1);
                     std::fprintf(stderr, "strata serve: not enough VRAM left for a %d-token verify window: windows are %d tokens at most from here\n", T + 1, T);
                     err.clear();
+                    if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
                     drive.d.layers = 0;
                     drive.d.experts = 0;
                     drive.d.failed = false;
@@ -40966,6 +40983,9 @@ int main(int argc, char** argv) {
                     }
                     // A smaller target window still belongs to the same direct slot.
                     if(!reserve_gen()){std::printf("ERR serial retry reservation\n");return 1;}
+#ifdef STRATA_RTX30_CUDA
+                    rtx30_prev_verify = dec_snap();
+#endif
                     run_ok = linear_on && indexed ? verify_direct()
                                                   : ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
                 }
@@ -41514,8 +41534,9 @@ int main(int argc, char** argv) {
 #ifdef STRATA_RTX30_CUDA
                         if (srv_rtx30_ev_on && !merged) {
                             const double ev_ms = sam_fast_skip_round ? (r_ms + (df2.sparse_kv_enabled() ? 1.48 : 1.05)) : r_ms;
-                            const int64_t cur_exp_misses = drive.d.experts;
-                            const int64_t round_misses = std::max<int64_t>(0, cur_exp_misses - rtx30_prev_exp_misses);
+                            const int64_t round_misses =
+                                std::max<int64_t>(0, drive.d.multi_misses - rtx30_prev_verify.misses) +
+                                std::max<int64_t>(0, drive.d.pcie_experts - rtx30_prev_verify.pcie);
                             const double denom_e = (double) std::max<int64_t>(1, (int64_t) T * g.n_layers * g.n_expert_used);
                             const double mfrac = std::min(1.0, (double) round_misses / denom_e);
                             srv_rtx30_ev.set_context(p);
@@ -41524,9 +41545,6 @@ int main(int argc, char** argv) {
 #endif  // STRATA_RTX30_CUDA
                     }
                 }
-#ifdef STRATA_RTX30_CUDA
-                rtx30_prev_exp_misses = drive.d.experts;
-#endif  // STRATA_RTX30_CUDA
                 x = outv[(size_t) a];
                 p += a + 1;
             }

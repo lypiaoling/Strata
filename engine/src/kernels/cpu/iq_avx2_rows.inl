@@ -298,11 +298,40 @@ inline void row_dot_iq1m(const uint8_t* row, int nblocks, const block_q8_K* cons
     for (int t = 0; t < NT; ++t) res[t] = ggml_hsum8(acc1[t]) + 0.125f * ggml_hsum8(acc2[t]);
 }
 
+template <int NT, bool EX> STRATA_ROWS_FN
+inline void row_dot_iq4_xs(const uint8_t* row, int nb, const block_q8_K* const* y, const iq4::Block* aq, float* res) {
+    const int pf = prefetch_distance();
+    const __m256i table = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)kvalues_iq4nl));
+    __m256 acc[NT] = {};
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* blk = row + (size_t)i * sizeof(block_iq4_xs);
+        rows_ahead(blk, pf);
+        const __m256i sc = iq4::scales(blk);
+        __m256i lo[NT] = {}, hi[NT] = {};
+        for (int k = 0; k < 4; ++k) {
+            const auto w = iq4::decode(blk, k, table, sc);
+            for (int t = 0; t < NT; ++t) {
+                const auto& a = aq[(size_t)t * nb + i].pair[k];
+                lo[t] = madd_add(lo[t], iq4::products(w.lo, a.lo), w.scale);
+                hi[t] = madd_add(hi[t], iq4::products(w.hi, a.hi), w.scale);
+            }
+        }
+        const float dx = h2f(u16(blk));
+        for (int t = 0; t < NT; ++t) {
+            const __m256 lanes = _mm256_cvtepi32_ps(iq4::lanes(lo[t], hi[t]));
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), lanes, acc[t]);
+        }
+    }
+    // Keep both float contracts: the singleton tree for EX, the original row tree otherwise.
+    for (int t = 0; t < NT; ++t) res[t] = EX ? ggml_hsum8(acc[t]) : hsum8(acc[t]);
+}
+
 template <int TY, int NT, bool EX = false> STRATA_ROWS_FN
 inline void row_dot_any(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res,
-                        const int16_t* const* aux = nullptr) {
+                        const int16_t* const* aux, const iq4::Block* aq) {
     if constexpr (TY == 29) row_dot_iq1m<NT>(row, nblocks, y, aux, res);
     else if constexpr (TY == 17) row_dot_iq2xs<NT, EX>(row, nblocks, y, res);
+    else if constexpr (TY == 23) row_dot_iq4_xs<NT, EX>(row, nblocks, y, aq, res);
     else                    row_dot<TY, NT, EX>(row, nblocks, y, res);
 }
 
@@ -321,10 +350,11 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
             aux[t] = pre.data() + (size_t) t * nb * 128;
         }
     }
+    const auto* aq = TY == 23 ? iq4::prepare(act, NT, nb) : nullptr;
     float g[NT], u[NT];
     for (int r = r0; r < r1; ++r) {
-        row_dot_any<TY, NT, EX>(blob + (size_t) r * gu_row, nb, y, g, aux);
-        row_dot_any<TY, NT, EX>(blob + up_off + (size_t) r * gu_row, nb, y, u, aux);
+        row_dot_any<TY, NT, EX>(blob + (size_t) r * gu_row, nb, y, g, aux, aq);
+        row_dot_any<TY, NT, EX>(blob + up_off + (size_t) r * gu_row, nb, y, u, aux, aq);
         for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
     }
 }
@@ -343,9 +373,10 @@ void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act,
             aux[t] = pre.data() + (size_t) t * nb * 128;
         }
     }
+    const auto* aq = TY == 23 ? iq4::prepare(act, NT, nb) : nullptr;
     float res[NT];
     for (int r = r0; r < r1; ++r) {
-        row_dot_any<TY, NT, EX>(w + (size_t) r * row_bytes, nb, y, res, aux);
+        row_dot_any<TY, NT, EX>(w + (size_t) r * row_bytes, nb, y, res, aux, aq);
         for (int t = 0; t < NT; ++t) out[t][r] = res[t];
     }
 }
@@ -535,6 +566,15 @@ void dot_rows_wide_iq1m(const uint8_t* w, size_t row_bytes, int n, const void* c
 template <int TY, bool EX> STRATA_ROWS_FN
 void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                 float* const* ff, int r0, int r1) {
+    if constexpr (TY == 23) {
+        while (nt > 8) {
+            gu_rows<23, 8, EX>(blob, gu_row, up_off, n, act, ff, r0, r1);
+            act += 8;
+            ff += 8;
+            nt -= 8;
+        }
+        if (nt <= 0) return;
+    }
     switch (nt) {
         case 1: gu_rows<TY, 1, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 2: gu_rows<TY, 2, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
@@ -550,7 +590,9 @@ void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n
 template <int TY, bool EX> STRATA_ROWS_FN
 void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0,
                  int r1) {
-    if constexpr (EX) {
+    // IQ4_XS magnitudes reach 127. The wide unsigned-activation trick can saturate
+    // maddubs and would also lose the signed -128 wrap. Keep the paired rows.
+    if constexpr (EX && TY != 23) {
         if (nt >= 7) {   // (a prompt chunk's tokens: one decode of a block for all of them)
             if constexpr (TY == 29) dot_rows_wide_iq1m(w, row_bytes, n, act, nt, out, r0, r1);
             else dot_rows_wide<TY>(w, row_bytes, n, act, nt, out, r0, r1);
