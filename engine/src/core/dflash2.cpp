@@ -55,6 +55,14 @@ void df2_clear_ring_tags_dev(int64_t* tag, int ring_slots, const int32_t* pos0_p
 void df2_bridge_b2_b3(int32_t* out_tok, const float* out_prob, int32_t* d_meta, const int32_t* m_meta, int ndraft, void* stream);
 void df2_select_fork(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
                      const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4, float* pair_scratch, int32_t* fork_out);
+#if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
+void df2_select_tree16_calibrated(const float* hp, const float* unary, const int32_t* tok,
+                                  const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows, int max_nodes,
+                                  const int32_t* anchor_tok, float tau, float beta0, float beta_deep, float gamma,
+                                  float* prob_lattice, int32_t* out_tok, int32_t* out_parent,
+                                  int32_t* out_depth, uint32_t* out_anc, float* out_reach,
+                                  void* stream, bool q4_cb, const float* log_z_tail);
+#endif
 }  // namespace strata::kernels
 
 namespace strata::core {
@@ -1253,6 +1261,32 @@ bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, s
     return true;
 }
 
+void Dflash2Drafter::record_tree16(const Tensor& pred, const Tensor& succ, int row0, int rows, int budget,
+                                   const int32_t* anchor, int32_t* out, cudaStream_t cs, const float* log_z_tail) {
+    const float* hp = hsel_ + (size_t) row0 * rank_;
+    const float* unary = topval_ + (size_t) row0 * kernels::kDf2TopK;
+    const int32_t* tok = toptok_ + (size_t) row0 * kernels::kDf2TopK;
+    const auto* pred_cb = reinterpret_cast<const uint16_t*>(blob_ + pred.off);
+    const auto* succ_cb = reinterpret_cast<const uint16_t*>(blob_ + succ.off);
+    auto* anc = reinterpret_cast<uint32_t*>(out + 96);
+    auto* reach = reinterpret_cast<float*>(out + 128);
+    const bool cb_q4 = pred.dtype == "q4_0";
+#if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
+    if (tree16_cal_max_t_) {
+        // Final norm has consumed mlp_ before the tree stream forks. Its kRows * N_
+        // floats (N_ >= 512) cover rows * 256, disjoint from the linear selector's
+        // topscratch_. Both 2-branch selects execute in order on the same stream.
+        const auto& cal = tree16_cal_params_;
+        kernels::df2_select_tree16_calibrated(hp, unary, tok, pred_cb, succ_cb, rank_, rows, budget, anchor,
+                                              cal.tau, cal.beta0, cal.beta_deep, cal.gamma, mlp_,
+                                              out, out + 32, out + 64, anc, reach, cs, cb_q4, log_z_tail);
+        return;
+    }
+#endif
+    kernels::df2_select_tree16(hp, unary, tok, pred_cb, succ_cb, rank_, rows, budget, anchor,
+                               out, out + 32, out + 64, anc, reach, cs, cb_q4, log_z_tail);
+}
+
 bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) {
     using namespace kernels;
     try {
@@ -1414,14 +1448,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
                                      tree_fork ? fn_ : reinterpret_cast<float*>(topscratch_));
             }
             if (tree16_mode_) {
-                df2_select_tree16(hsel_, topval_, toptok_,
-                                  reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
-                                  reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
-                                  rank_, ndraft_, std::min<int>(strata::spec::TreePlan16::kMaxT, strata::kernels::kWindowMaxT), d_meta_ + 16,
-                                  out_tok_ + 128, out_tok_ + 160, out_tok_ + 192,
-                                  reinterpret_cast<uint32_t*>(out_tok_ + 224),
-                                  reinterpret_cast<float*>(out_tok_ + 256),
-                                  tcs, cb_q4, d_lzt);
+                record_tree16(pred_t, succ_t, 0, ndraft_, tree16_budget(), d_meta_ + 16, out_tok_ + 128, tcs, d_lzt);
             } else {
                 df2_select_tree(hsel_, topval_, toptok_,
                                 reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
@@ -1743,12 +1770,15 @@ void Dflash2Drafter::last_tree(strata::spec::TreePlan& plan) const {
 void Dflash2Drafter::last_tree16(strata::spec::TreePlan16& plan) const {
     plan = {};
     if (!tree16_mode_ || h_out_ == nullptr) return;
-    const int kN = std::min<int>(strata::spec::TreePlan16::kMaxT, strata::kernels::kWindowMaxT);
+    const int kN = tree16_budget();
     plan.T = kN;
     const volatile int32_t* pi = h_out_;
     const volatile uint32_t* pu = reinterpret_cast<const volatile uint32_t*>(h_out_);
     const volatile float* pf = reinterpret_cast<const volatile float*>(h_out_);
     for (int u = 0; u < kN; ++u) {
+#if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
+        if (tree16_cal_max_t_ && u > 0 && pi[160 + u] < 0) { plan.T = u; break; }
+#endif
         plan.tok[u] = pi[128 + u];
         plan.parent[u] = pi[160 + u];
         plan.depth[u] = pi[192 + u];
@@ -3651,7 +3681,6 @@ bool Dflash2Drafter::record_block_2branch(cudaStream_t cs, int n_prefix, bool us
         gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, m2, cs, xqp_, xdp_);
         const auto& pred_t = find("candidate_selector.predecessor_codebook");
         const auto& succ_t = find("candidate_selector.successor_codebook");
-        const bool cb_q4 = pred_t.dtype == "q4_0";
         float* d_lzt0 = nullptr;
         float* d_lzt1 = nullptr;
         if (tree_sink_) {
@@ -3661,23 +3690,9 @@ bool Dflash2Drafter::record_block_2branch(cudaStream_t cs, int n_prefix, bool us
             df2_logits_tail_sink(logits_ + (size_t) m * (size_t) n_dvocab_, (int) n_dvocab_, topval_ + (size_t) m * 16u,
                                  m, d_lzt1, cs, reinterpret_cast<float*>(topscratch_));
         }
-        const int tree_budget = std::min<int>(16, std::min<int>(strata::spec::TreePlan16::kMaxT, strata::kernels::kWindowMaxT));
-        df2_select_tree16(hsel_, topval_, toptok_,
-                          reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
-                          reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
-                          rank_, m, tree_budget, d_meta_ + 16,
-                          out_tok_ + 128, out_tok_ + 160, out_tok_ + 192,
-                          reinterpret_cast<uint32_t*>(out_tok_ + 224),
-                          reinterpret_cast<float*>(out_tok_ + 256),
-                          cs, cb_q4, d_lzt0);
-        df2_select_tree16(hsel_ + (size_t) m * (size_t) rank_, topval_ + (size_t) m * 16u, toptok_ + (size_t) m * 16u,
-                          reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
-                          reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
-                          rank_, m, tree_budget, d_meta_ + 23,
-                          out_tok_ + 512, out_tok_ + 544, out_tok_ + 576,
-                          reinterpret_cast<uint32_t*>(out_tok_ + 608),
-                          reinterpret_cast<float*>(out_tok_ + 640),
-                          cs, cb_q4, d_lzt1);
+        const int tree_budget = std::min(16, tree16_budget());
+        record_tree16(pred_t, succ_t, 0, m, tree_budget, d_meta_ + 16, out_tok_ + 128, cs, d_lzt0);
+        record_tree16(pred_t, succ_t, m, m, tree_budget, d_meta_ + 23, out_tok_ + 512, cs, d_lzt1);
     } catch (const std::exception& e) {
         err = e.what();
         return false;
@@ -3762,7 +3777,7 @@ bool Dflash2Drafter::draft_block_2branch(int64_t s0, const int32_t* pfx0, int64_
         const volatile int32_t* id = h_out_ + base_off + 64;
         const volatile uint32_t* ia = reinterpret_cast<const volatile uint32_t*>(h_out_ + base_off + 96);
         const volatile float* ir = reinterpret_cast<const volatile float*>(h_out_ + base_off + 128);
-        const int lim = std::min<int>(16, strata::spec::TreePlan16::kMaxT);
+        const int lim = std::min(16, tree16_budget());
         int cnt = 0;
         for (int u = 0; u < lim; ++u) {
             const float r = ir[u];

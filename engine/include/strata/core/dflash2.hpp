@@ -287,6 +287,20 @@ public:
 #else
     void last_fork_2nd(Fork2nd& out) const;
 #endif
+#if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
+    /// Configure once before prepare(). The selector and host readback share this budget.
+    void set_tree16_calibrated(int max_t, strata::spec::Df2Tree16CalParams cal = {}) {
+        set_tree16_mode(true, false);
+        tree16_cal_max_t_ = strata::spec::df2_tree_width(std::clamp(max_t, 2, strata::kernels::kWindowMaxT));
+        tree16_cal_params_ = cal;
+    }
+#endif
+    int tree16_budget() const {
+#if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
+        if (tree16_cal_max_t_) return tree16_cal_max_t_;
+#endif
+        return std::min<int>(strata::spec::TreePlan16::kMaxT, strata::kernels::kWindowMaxT);
+    }
 
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }
@@ -321,6 +335,8 @@ private:
                         const int32_t* pos_dev = nullptr, const int32_t* epoch_dev = nullptr,
                         bool defer_log_join = false);
     bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
+    void record_tree16(const Tensor& pred, const Tensor& succ, int row0, int rows, int budget,
+                       const int32_t* anchor, int32_t* out, cudaStream_t cs, const float* log_z_tail);
     void select_head(const float* logits, int count, cudaStream_t stream);
     bool split_head_ = false;
     bool split_block_ = false;
@@ -454,6 +470,10 @@ private:
     int ndraft_ = kDrafts;
     bool tree_mode_ = false;
     bool tree16_mode_ = false;
+#if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
+    int tree16_cal_max_t_ = 0;
+    strata::spec::Df2Tree16CalParams tree16_cal_params_{};
+#endif
     bool tree_sink_ = true;          ///< drafts a window can use (set_max_drafts)
     int64_t have_ctx_ = 0;
     // ---- ring log (see begin_request)

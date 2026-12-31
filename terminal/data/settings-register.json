@@ -10780,6 +10780,32 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DF2_TREE16_CAL",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Opt-in calibrated DFlash2 tree drafting (#12062).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DF2_TREE_MAX_T",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Opt-in cap for calibrated DFlash2 tree width (e.g. 8 for 8GB GPUs).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DF2_OVERLAP_CTX",
    "backends": [
     "cuda-hip"

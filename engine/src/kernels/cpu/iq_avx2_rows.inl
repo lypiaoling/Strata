@@ -353,8 +353,17 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
     const auto* aq = TY == 23 ? iq4::prepare(act, NT, nb) : nullptr;
     float g[NT], u[NT];
     for (int r = r0; r < r1; ++r) {
-        row_dot_any<TY, NT, EX>(blob + (size_t) r * gu_row, nb, y, g, aux, aq);
-        row_dot_any<TY, NT, EX>(blob + up_off + (size_t) r * gu_row, nb, y, u, aux, aq);
+        const uint8_t* gr = blob + (size_t)r * gu_row;
+        if constexpr (TY == 23 && NT == 1 && !STRATA_ROWS_VNNI) {
+            const int pf = prefetch_distance();
+            const auto acc = iq4::gate_up(nb, gr, gr + up_off, (const uint8_t*)y[0], aq,
+                                          [pf](const uint8_t* b) { rows_ahead(b, pf); });
+            g[0] = EX ? ggml_hsum8(acc.gate) : hsum8(acc.gate);
+            u[0] = EX ? ggml_hsum8(acc.up) : hsum8(acc.up);
+        } else {
+            row_dot_any<TY, NT, EX>(gr, nb, y, g, aux, aq);
+            row_dot_any<TY, NT, EX>(gr + up_off, nb, y, u, aux, aq);
+        }
         for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
     }
 }

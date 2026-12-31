@@ -478,6 +478,50 @@ struct MidSpliceResult {
 #include "strata/core/rtx30_firstuse.hpp"
 #include "strata/core/rtx30_q4_draft.hpp"
 #include "strata/core/rtx30_serving_policy.hpp"
+
+#ifdef STRATA_Q4_LITE
+// Accumulate every node's reach, but compare rates only at supported graph widths.
+// Keep T >= 2 when possible to stay in the multi-row verify kernel family.
+static int choose_cal_tree16_T(const strata::core::Rtx30SpecSelector& sel,
+                               const strata::spec::TreePlan16& plan,
+                               int cap, double draft_ms_saved) {
+    const int lim = std::min({cap, plan.T, strata::core::Rtx30SpecSelector::kMaxN});
+    sel.last_tree_raw_acc_ = 0.0;
+    if (lim <= 1) return std::max(1, lim);
+    const double tc = sel.tree_cal();
+    double rates[strata::core::Rtx30SpecSelector::kMaxN + 1] = {};
+    double raw_acc_at[strata::core::Rtx30SpecSelector::kMaxN + 1] = {};
+    double raw_acc = 0.0;
+    double ec = 1.0;
+    int max_eval = 2;
+    for (int t = 2; t <= lim; ++t) {
+        const double r = std::clamp((double) plan.reach[t - 1], 0.0, 1.0);
+        if (t > 2 && r <= 1e-4) break;
+        raw_acc += r;
+        raw_acc_at[t] = raw_acc;
+        ec += std::clamp(r * tc, 0.0, 1.0);
+        rates[t] = ec / sel.effective_ms(t, ec, draft_ms_saved);
+        max_eval = t;
+    }
+    int best_T = 2;
+    double best_rate = rates[2];
+    bool have_last = false;
+    for (int t : strata::spec::kDf2TreeWidths) {
+        if (t > max_eval) break;
+        if (t == sel.last_T_) have_last = true;
+        if (rates[t] > best_rate) {
+            best_rate = rates[t];
+            best_T = t;
+        }
+    }
+    int chosen = best_T;
+    if (sel.hyst_margin_ > 0.0 && have_last && best_T != sel.last_T_) {
+        if (best_rate <= rates[sel.last_T_] * (1.0 + sel.hyst_margin_)) chosen = sel.last_T_;
+    }
+    sel.last_tree_raw_acc_ = raw_acc_at[chosen];
+    return chosen;
+}
+#endif  // STRATA_Q4_LITE
 #endif  // STRATA_RTX30_CUDA
 // REVIEW-NV M3: the engine's main card takes the #8211 drafting / batching defaults (a CUDA card of the strata/core/nv8211.hpp table).  Set once at
 // start; false on HIP, Metal and SYCL, which keep the 0.1.75.1 defaults (STRATA_SUFFIX_SHADOW, STRATA_BATCH_WIDE_DF2, STRATA_BATCH_ASYNC_COMMIT,
@@ -6468,9 +6512,17 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+    // Save the draft budget before suffix lookup widens o.spec. The latter
+    // sizes linear windows and must never raise the tree capture limit.
+    const int df2_cal_max_t = o.draft == "dflash2" && o.spec >= 2 && !multi_gpu && o.loop_adapter.empty() &&
+                             strata::kernels::kWindowMaxT >= 16 && strata::spec::df2_tree16_cal_enabled()
+        ? strata::spec::df2_tree_max_t(o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec,
+                                      ::strata::program::RuntimeConfig::value("STRATA_DF2_TREE_MAX_T"))
+        : 0;
     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
         o.mtp_max_t = o.spec;
         const int s_lim = (strata::core::r9700_q4_active() || strata::core::kqp_draft_active()
+                           || (df2_cal_max_t >= 2 && o.spec > 8)
 #if defined(STRATA_GPU_METAL)
                            || strata::core::kqp_metal_enabled()
 #endif
@@ -6543,7 +6595,7 @@ int main(int argc, char** argv) {
 #else
         const int df2_max_row = (strata::kernels::kVerifyMaxT >= 17 && strata::spec::BwDeepSpec::enabled_env())
                                     ? (int) strata::kernels::kVerifyLongT
-                                    : strata::core::Dflash2Drafter::kRows;
+                                    : df2_cal_max_t >= 2 ? 16 : strata::core::Dflash2Drafter::kRows;
         const int capped = strata::core::dflash2_lookup_cap(o.draft == "dflash2", o.lookup_max_t, df2_max_row);
 #endif
         if (capped != o.lookup_max_t) {
@@ -6590,6 +6642,7 @@ int main(int argc, char** argv) {
     // (--lookup-max-t: a prompt-lookup window may be longer, up to kVerifyLongT; the MTP drafts stay at mtp_max_t)
     const int spec_cap = ((o.lookup_max_t > 0 && o.suffix_draft > 0) || strata::core::r9700_q4_active() || strata::core::kqp_draft_active() ||
                           (o.draft == "dflash2" && strata::kernels::kVerifyMaxT >= 17 && strata::spec::BwDeepSpec::enabled_env())
+                          || df2_cal_max_t >= 2
 #if defined(STRATA_GPU_METAL)
                           || strata::core::kqp_metal_enabled()
 #endif
@@ -11975,7 +12028,9 @@ int main(int argc, char** argv) {
                                           ? std::max(std::min<int>((int) strata::kernels::kWindowMaxT, strata::spec::SpeculativeController::kMaxTrackedT),
                                                      std::min<int>(o.lookup_max_t, std::min<int>((int) strata::kernels::kVerifyLongT, strata::spec::DraftPolicy::kMaxT)))
                                           : std::min<int>((int) strata::kernels::kWindowMaxT, strata::spec::SpeculativeController::kMaxTrackedT))
-                               : (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_CHAIN", strata::kernels::kWindowMaxT >= 16) && o.spec > 8 ? (int) strata::kernels::kWindowMaxT
+                               : ((strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_CHAIN", strata::kernels::kWindowMaxT >= 16)
+                                   || df2_cal_max_t >= 2
+                                  ) && o.spec > 8 ? (int) strata::kernels::kWindowMaxT
                                   : ((strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2", true) || strata::core::kqp_amd_active()) ? 8
                                      : strata::core::dflash2_auto_cap(uma, cc_major, cc_minor, card_bytes))));
 #endif
@@ -19026,10 +19081,11 @@ int main(int argc, char** argv) {
         constexpr int kPenaltyWindowCap = 4096;
         // (the widest window the run can have: a batch of more than kVerifyNarrowT slots is one way to a wider one, a
         // prompt-lookup window longer than that (--lookup-max-t) the other)
-        const size_t kHistSlots = (size_t) kPenaltyWindowCap *
-            (size_t) (o.lookup_max_t > (int) strata::kernels::kVerifyNarrowT ? strata::kernels::kVerifyLongT
+        const int hist_rows = o.lookup_max_t > (int) strata::kernels::kVerifyNarrowT ? strata::kernels::kVerifyLongT
                       : (strata::program::batch_window_planner::planner_enabled() && stages.empty() && o.batch > 0) ? batch_max_t()
-                      : o.batch > strata::kernels::kVerifyNarrowT || batch_mtp_wide() ? strata::kernels::kVerifyMaxT : strata::kernels::kVerifyNarrowT);
+                      : o.batch > strata::kernels::kVerifyNarrowT || batch_mtp_wide() ? strata::kernels::kVerifyMaxT : strata::kernels::kVerifyNarrowT;
+        const size_t kHistSlots = (size_t) kPenaltyWindowCap *
+            (size_t) (df2_cal_max_t >= 2 ? std::max(hist_rows, o.spec) : hist_rows);
         int32_t* d_hist = nullptr;
         std::vector<int32_t> hist_stage(kHistSlots, -1);
         const int hist_dev = last_st ? last_st->dev : -1;   // with the head: the last stage's device
@@ -19531,6 +19587,7 @@ int main(int argc, char** argv) {
         };
 #endif
         bool serve_ubtree_ready = false;
+        bool df2_tree16_cal = false;
         if (!use_df2 && use_mtp && !multi_gpu && n_stages == 1 &&
             (!ss.ple.ready() || ((ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) && ss.ple.w.value_bf16 != nullptr)) &&
             strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_TREE", false)) {
@@ -19563,6 +19620,14 @@ int main(int argc, char** argv) {
 #else  // not STRATA_RTX30_CUDA: the base text
                 : strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_TREE", false);
 #endif  // STRATA_RTX30_CUDA
+#if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
+            if (df2_cal_max_t >= 2 && n_stages == 1 && ple_tree_ok && !linear_on) {
+                df2.set_tree16_calibrated(std::min(o.spec, df2_cal_max_t));
+                df2_tree16_cal = true;
+                serve_ubtree_ready = true;
+                std::fprintf(stderr, "strata serve: calibrated DFlash2 Tree-16 active (tree T<=%d, GPU exp-race)\n", df2.tree16_budget());
+            } else
+#endif  // STRATA_Q4_LITE && STRATA_RTX30_CUDA
             if (ubtree_want && !multi_gpu && n_stages == 1 && ple_tree_ok) {
 #ifdef STRATA_RTX30_CUDA
                 if ((strata::core::r9700_q4_draft_active() && o.spec > 8) ||
@@ -23703,6 +23768,7 @@ int main(int argc, char** argv) {
         int S_mtp_uncapped = -1;  // --spec-long-ctx: the window before a long prompt capped it
         int S_look = S;   // --draft auto: the widest window a prompt-lookup draft may make for this request (the MTP requests keep the MTP's width, as without DFlash2)
         int df2_serve_win_cap = S;   // lowered at runtime if a DFlash2 verify window graph capture runs out of VRAM
+        int df2_serve_tree_cap = df2_cal_max_t;   // a tree capture failure must not shorten linear lookup
         if (use_mtp && S_mtp < S) mtp.set_max_drafts(S_mtp - 1);
         // --pipeline-windows 2 loads the drafter with 8 rows: the serial loop's chain keeps its own length
         else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
@@ -35471,7 +35537,7 @@ int main(int argc, char** argv) {
             strata::spec::SamProposal dfr_sam_prop{};
             int sam_skip_fail_streak = 0;
             int sam_skip_cooldown = 0;
-            const bool srv_sam_fast_skip_on = req_df2 && o.suffix_draft > 0 && sfx.sam_mode() &&
+            const bool srv_sam_fast_skip_on = req_df2 && !df2_tree16_cal && o.suffix_draft > 0 && sfx.sam_mode() &&
 #ifdef STRATA_RTX30_CUDA
                 (strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SAM_FAST_SKIP", true) ||
                  strata::core::rtx30_q4_feature_fast("STRATA_RTX30_Q4_SAM_FAST_SKIP", true));
@@ -35538,8 +35604,19 @@ int main(int argc, char** argv) {
             const bool srv_mtp_tree = serve_ubtree_ready && !req_df2 && use_mtp && req_sp.greedy && req_sp.temperature <= 0.0f &&
                                       hist_n == 0 && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr &&
                                       strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_TREE", false);
-            const bool srv_ubtree_req = !batch_direct_slot && serve_ubtree_ready && (req_df2 || srv_mtp_tree) && req_sp.greedy && req_sp.temperature <= 0.0f &&
-                                        hist_n == 0 && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr;
+            static const char* gumbel_env = ::strata::program::RuntimeConfig::value("STRATA_SPEC_GUMBEL");
+            static const bool gumbel_disabled = gumbel_env != nullptr && gumbel_env[0] != '\0' && std::atoi(gumbel_env) == 0;
+            const bool srv_df2_cal_tree = df2_tree16_cal && req_df2 && !batch_direct_slot && !req_mask &&
+                                          req_bias.empty() && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr &&
+                                          (req_sp.greedy || req_sp.temperature <= 0.0f || req_sp.gumbel || !gumbel_disabled);
+            if (srv_df2_cal_tree && !req_sp.greedy && req_sp.temperature > 0.0f) {
+                req_sp.gumbel = true;
+                ver.set_sampling(req_sp);
+                if (pipe) ver_b.set_sampling(req_sp);
+            }
+            const bool srv_ubtree_req = srv_df2_cal_tree ||
+                                        (!df2_tree16_cal && !batch_direct_slot && serve_ubtree_ready && (req_df2 || srv_mtp_tree) && req_sp.greedy && req_sp.temperature <= 0.0f &&
+                                         hist_n == 0 && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr);
             const bool srv_hybrid_mtp = srv_ubtree_req && req_df2 && use_mtp && df2.tree16_mode() &&
                                         strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_HYBRID_MTP", false);
             const bool srv_mtp_2br = srv_ubtree_req && req_df2 && use_mtp && df2.tree16_mode() &&
@@ -35549,15 +35626,17 @@ int main(int argc, char** argv) {
             double srv_ub_ema_rate = 0.0;
             static thread_local strata::core::R9700LinearDinkelbach srv_dink;
 #ifdef STRATA_RTX30_CUDA
-            static thread_local strata::core::Rtx30SpecSelector srv_rtx30_ev(!strata::core::rtx30_q4_resident_card());
+            static thread_local strata::core::Rtx30SpecSelector srv_rtx30_ev(
+                (!df2_tree16_cal || !all_experts_resident) && !strata::core::rtx30_q4_resident_card());
 #endif  // STRATA_RTX30_CUDA
             static thread_local strata::core::R9700BigramSuffix srv_bigram;
             const bool srv_dink_on = (req_df2 || srv_mtp_tree) && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_DINK", true) && !o.draft_conf_set;
 #ifdef STRATA_RTX30_CUDA
-            const bool srv_rtx30_ev_on = (req_df2 || use_mtp) &&
-                ((!o.draft_conf_set && strata::core::rtx30_q4_feature_fast("STRATA_RTX30_Q4_SPEC_EV", true)) ||
-                 (strata::core::rtx30_q4_active() && ::strata::program::RuntimeConfig::value("STRATA_RTX30_Q4_SPEC_EV") != nullptr &&
-                  ::strata::program::RuntimeConfig::value("STRATA_RTX30_Q4_SPEC_EV")[0] == '1'));
+            const bool srv_rtx30_ev_on = strata::spec::cal_tree16_server_ev_enabled(srv_df2_cal_tree, srv_dink_on, o.draft_conf_set, o.draft_conf) ||
+                ((req_df2 || use_mtp) &&
+                 ((!o.draft_conf_set && strata::core::rtx30_q4_feature_fast("STRATA_RTX30_Q4_SPEC_EV", true)) ||
+                  (strata::core::rtx30_q4_active() && ::strata::program::RuntimeConfig::value("STRATA_RTX30_Q4_SPEC_EV") != nullptr &&
+                   ::strata::program::RuntimeConfig::value("STRATA_RTX30_Q4_SPEC_EV")[0] == '1')));
             if (srv_rtx30_ev_on) {
                 srv_rtx30_ev.begin_request((int64_t) n_prompt, req_df2, !all_experts_resident && !strata::core::rtx30_q4_resident_card());
             }
@@ -36660,7 +36739,7 @@ int main(int argc, char** argv) {
                         // a probabilistic window must not condition the source on the draw: the policy copy fixed at the request's start
                         // chooses, and the lookup is taken without asking whether the MTP's first guess agrees
                         const bool probabilistic = use_mtp && !req_df2 && !solo_mtp_oom_skip && active_mtp().prob();   // DFlash2's candidates are not draws from the MTP's q
-                        const bool sam_tree_handles_raw = sfx.sam_mode() && srv_ubtree_req && !probabilistic && req_draft_on &&
+                        const bool sam_tree_handles_raw = sfx.sam_mode() && srv_ubtree_req && !srv_df2_cal_tree && !probabilistic && req_draft_on &&
                             sfx_cached_src == 1 && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_SUFFIX_GRAFT", true);
                         const bool cap_raw_sfx = (srv_sfx_raw_max_t > 0 && sfx_cached_src == 1);
                         const int k_offer = sam_tree_handles_raw ? 0
@@ -36751,7 +36830,7 @@ int main(int argc, char** argv) {
                 }
 #ifdef STRATA_RTX30_CUDA
                 // Online Empirical Dinkelbach / Expected-Value linear window optimizer (100% lossless)
-                if ((srv_dink_on || srv_rtx30_ev_on) && draft_on && !first_window && !merged && !from_sfx && !gated_proposal && chain_n == 0 && !win_forced) {
+                if ((srv_dink_on || srv_rtx30_ev_on) && !(srv_df2_cal_tree && srv_have_tree) && draft_on && !first_window && !merged && !from_sfx && !gated_proposal && chain_n == 0 && !win_forced) {
 #else  // not STRATA_RTX30_CUDA: the base text
                 // R9700 Online Empirical Dinkelbach linear/chained window optimizer (100% lossless)
                 if (srv_dink_on && draft_on && !first_window && !merged && !from_sfx && !gated_proposal && chain_n == 0 && !win_forced) {
@@ -36771,16 +36850,20 @@ int main(int argc, char** argv) {
 #endif  // STRATA_RTX30_CUDA
                 }
                 bool srv_round_tree = false;
+                bool srv_used_tree16_ev = false;
 #if defined(STRATA_HAVE_DFLASH2)
-                if (srv_ubtree_req && srv_have_tree && !req_mask && !first_window && !merged && (!from_sfx || !dfr_lookup) && !gated_proposal &&
+                // Once lookup wins, keep its entire linear copy, including T=16.
+                if (srv_ubtree_req && srv_have_tree && !req_mask && !first_window && !merged &&
+                    (!from_sfx || (!srv_df2_cal_tree && !dfr_lookup)) && !gated_proposal &&
                     chain_n == 0 && !win_forced && srv_tree16.tok[0] == x) {
                     const bool tree16_on = srv_mtp_tree || df2.tree16_mode();
-                    const int max_t_tree = tree16_on ? strata::spec::TreePlan16::kMaxT : strata::spec::TreePlan::kMaxT;
+                    const int max_t_tree = srv_df2_cal_tree ? df2_serve_tree_cap :
+                                           tree16_on ? strata::spec::TreePlan16::kMaxT : strata::spec::TreePlan::kMaxT;
                     const int room_t = (int) std::min<int64_t>(std::min<int>(max_t_tree, S_mtp), o.max_context - p);
 #ifdef STRATA_RTX30_CUDA
                     // Intra-window QSA block scoring in verify.cpp is 0-ULP exact up to 128K under STRATA_R9700_Q4 / STRATA_RTX30_Q4!
                     const bool ub_all_ctx = strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_UB_ALL_CTX", true) ||
-                                            strata::core::rtx30_q4_tree_exact();
+                                            strata::core::rtx30_q4_tree_exact() || srv_df2_cal_tree;
 #else  // not STRATA_RTX30_CUDA: the base text
                     // Intra-window QSA block scoring in verify.cpp is now 0-ULP exact up to 128K under STRATA_R9700_Q4!
                     const bool ub_all_ctx = strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_UB_ALL_CTX", true);
@@ -36927,16 +37010,35 @@ int main(int argc, char** argv) {
 #ifdef STRATA_RTX30_CUDA
                         const double tree_draft_saved = sam_fast_skip_round ? (df2.sparse_kv_enabled() ? 1.48 : 1.05) : 0.0;
                         if (srv_rtx30_ev_on) srv_rtx30_ev.set_context(p);
+#ifdef STRATA_Q4_LITE
+                        int T_tree = 1;
+                        switch (strata::spec::select_tree16_width_policy(
+                            srv_df2_cal_tree, srv_rtx30_ev_on, o.draft_conf_set, o.draft_conf)) {
+                        case strata::spec::Tree16WidthPolicy::FullCap:
+                            T_tree = std::min(tree_cap, srv_tree16.T);
+                            if (srv_df2_cal_tree) T_tree = strata::spec::df2_tree_width(T_tree);
+                            break;
+                        case strata::spec::Tree16WidthPolicy::CalibratedEv:
+                            srv_used_tree16_ev = true;
+                            T_tree = choose_cal_tree16_T(srv_rtx30_ev, srv_tree16, tree_cap, tree_draft_saved);
+                            break;
+                        case strata::spec::Tree16WidthPolicy::LegacyRtx30Ev:
+                            T_tree = srv_rtx30_ev.choose_tree16_T(srv_tree16, tree_cap, tree_draft_saved);
+                            break;
+                        case strata::spec::Tree16WidthPolicy::Dinkelbach:
+                            T_tree = srv_dink.choose_tree16_T(srv_tree16, tree_cap, sam_fast_skip_round ? (df2.sparse_kv_enabled() ? 1.48 : 1.25) : 0.0);
+                            break;
+                        }
+#else
                         int T_tree = (!srv_rtx30_ev_on && o.draft_conf_set && o.draft_conf <= 0.0)
-#else  // not STRATA_RTX30_CUDA: the base text
-                        int T_tree = (o.draft_conf_set && o.draft_conf <= 0.0)
-#endif  // STRATA_RTX30_CUDA
                             ? std::min(tree_cap, srv_tree16.T)
-#ifdef STRATA_RTX30_CUDA
                             : (srv_rtx30_ev_on
                                    ? srv_rtx30_ev.choose_tree16_T(srv_tree16, tree_cap, tree_draft_saved)
                                    : srv_dink.choose_tree16_T(srv_tree16, tree_cap, sam_fast_skip_round ? (df2.sparse_kv_enabled() ? 1.48 : 1.25) : 0.0));
+#endif
 #else  // not STRATA_RTX30_CUDA: the base text
+                        int T_tree = (o.draft_conf_set && o.draft_conf <= 0.0)
+                            ? std::min(tree_cap, srv_tree16.T)
                             : srv_dink.choose_tree16_T(srv_tree16, tree_cap, sam_fast_skip_round ? (df2.sparse_kv_enabled() ? 1.48 : 1.25) : 0.0);
 #endif  // STRATA_RTX30_CUDA
                         if (T_tree >= 2 && (!srv_tree16.is_linear_prefix(T_tree) || T_tree - 1 > (int) drafts.size())) {
@@ -37197,8 +37299,13 @@ int main(int argc, char** argv) {
                         // fed-back head `x` (it joins `consumed` only after this window commits), then the drafts
                         // before that row - what plain decode would have counted there.  (Until 0.1.19 only row 0
                         // was staged, and the drafted rows read unwritten slots.)
-                        strata::kernels::penalty_rows(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), window.data(), T,
-                                                      hist_n, hist_stage.data());
+                        if (srv_round_tree) {
+                            strata::spec::tree_penalty_rows(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0),
+                                                            srv_tree16, T, hist_n, hist_stage.data());
+                        } else {
+                            strata::kernels::penalty_rows(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), window.data(), T,
+                                                          hist_n, hist_stage.data());
+                        }
                         const strata::core::OnDevice on_h(hist_dev);
                         cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) hist_n * sizeof(int32_t),
                                    cudaMemcpyHostToDevice);
@@ -37270,24 +37377,37 @@ int main(int argc, char** argv) {
                 }
                 while (!run_ok && !drive.d.failed && req_df2 && T > 1 && !first_window && !merged && !gated_proposal &&
                        err.find("out of memory") != std::string::npos) {
-                    --T;
+                    const bool retry_cal_tree = srv_df2_cal_tree && srv_round_tree;
+                    if (retry_cal_tree) {
+                        // A shorter topological prefix retains the same parents and penalty rows.
+                        // Switch to a linear commit only when this prefix really is a chain.
+                        df2_serve_tree_cap = strata::spec::df2_tree_width(T - 1);
+                        std::fprintf(stderr, "strata serve: %d-token tree out of VRAM, retrying at T=%d\n", T, df2_serve_tree_cap);
+                        T = df2_serve_tree_cap;
+                        srv_round_tree = !srv_tree16.is_linear_prefix(T);
+#ifdef STRATA_RTX30_CUDA
+                        srv_rtx30_ev.last_tree_raw_acc_ = 0.0;
+#endif
+                    } else {
+                        --T;
+                        df2_serve_win_cap = T;
+                        S_mtp = std::min(S_mtp, T);
+                        S_look = std::min(S_look, T);
+                        policy.disable(T + 1);
+                        std::fprintf(stderr, "strata serve: not enough VRAM left for a %d-token verify window: windows are %d tokens at most from here\n", T + 1, T);
+                    }
                     T_mtp = std::min(T_mtp, T);
                     chain_n = std::max(0, T - T_mtp);
                     if (linear_on && !stage_gen()) {
                         std::printf("ERR linear GEN retry window\n");
                         return 1;
                     }
-                    df2_serve_win_cap = T;
-                    S_mtp = std::min(S_mtp, T);
-                    S_look = std::min(S_look, T);
-                    policy.disable(T + 1);
-                    std::fprintf(stderr, "strata serve: not enough VRAM left for a %d-token verify window: windows are %d tokens at most from here\n", T + 1, T);
                     err.clear();
                     if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
                     drive.d.layers = 0;
                     drive.d.experts = 0;
                     drive.d.failed = false;
-                    if (hist_n > 0) {
+                    if (hist_n > 0 && !retry_cal_tree) {
                         strata::kernels::penalty_rows(consumed.data() + pen_gen0, (int64_t) (consumed.size() - pen_gen0), window.data(), T,
                                                       hist_n, hist_stage.data());
                         const strata::core::OnDevice on_h(hist_dev);
@@ -37299,8 +37419,10 @@ int main(int argc, char** argv) {
 #ifdef STRATA_RTX30_CUDA
                     rtx30_prev_verify = dec_snap();
 #endif
-                    run_ok = linear_on && indexed ? verify_direct()
-                                                  : ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
+                    run_ok = retry_cal_tree && srv_round_tree
+                        ? ver.run_tree16(T, srv_tree16, p, decode_pool_fn, win_pool_user, outv.data(), err)
+                        : linear_on && indexed ? verify_direct()
+                        : ver.run(T, window.data(), p, decode_pool_fn, win_pool_user, outv.data(), err);
                 }
                 if (!run_ok || drive.d.failed) {
                     if (!drive.d.failed && strata::core::shared_kv_is_pool_oom_error(err) &&
@@ -37778,7 +37900,7 @@ int main(int argc, char** argv) {
                             const double denom_e = (double) std::max<int64_t>(1, (int64_t) T * g.n_layers * g.n_expert_used);
                             const double mfrac = std::min(1.0, (double) round_misses / denom_e);
                             srv_rtx30_ev.set_context(p);
-                            srv_rtx30_ev.observe(T, ev_ms, a, srv_round_tree, mfrac);
+                            srv_rtx30_ev.observe(T, ev_ms, a, srv_round_tree || srv_used_tree16_ev, mfrac);
                         }
 #endif  // STRATA_RTX30_CUDA
                     }
@@ -39604,6 +39726,7 @@ int main(int argc, char** argv) {
         }
         if (use_df2) df2.set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);   // the widest window - 1: the head and the walk run for that many rows
         int ubtree_mode = 0;
+        bool df2_tree16_cal_cli = false;
 #if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         {
             int ureq = 0;
@@ -39627,6 +39750,14 @@ int main(int argc, char** argv) {
 #endif
             }
             const bool ple_tree_ok = !ss.ple.ready() || ((ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) && ss.ple.w.value_bf16 != nullptr);
+#if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
+            if (df2_cal_max_t >= 2 && use_df2 && ple_tree_ok &&
+                o.spec_corrupt <= 0 && follow.empty() && o.spec_oracle.empty()) {
+                df2_tree16_cal_cli = true;
+                df2.set_tree16_calibrated(std::min(o.spec, df2_cal_max_t));
+                std::fprintf(stderr, "strata generate: calibrated DFlash2 Tree-16 active (tree T<=%d, GPU exp-race)\n", df2.tree16_budget());
+            } else
+#endif  // STRATA_Q4_LITE && STRATA_RTX30_CUDA
             if (ureq > 0 && use_df2 && !multi_gpu && ple_tree_ok && o.greedy && o.spec_corrupt <= 0 && follow.empty() && o.spec_oracle.empty()) {
                 ubtree_mode = ureq;
                 const bool use_sink = (ureq != 3);
@@ -39642,6 +39773,7 @@ int main(int argc, char** argv) {
                                  "0.25 GiB, a draft head 0.2 GiB); --vram-reserve-mib 1900 keeps it (the expert cache gives up about 2.5%% of its experts "
                                  "to the CPU). The MTP drafts instead.\n", err.c_str());
             use_df2 = false;
+            df2_tree16_cal_cli = false;
         }
         if (use_df2) std::fprintf(stderr, "strata generate: DFlash2 drafter on (%s, graphs captured in %.0f ms), %s\n", o.draft_model.c_str(), df2.ms_capture, df2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP layer stays as the fallback");
         else if (o.draft == "dflash2" && o.draft_mtp_spec_set && o.spec > o.draft_mtp_spec) o.spec = o.draft_mtp_spec;   // fell back: the MTP's own window
@@ -39652,7 +39784,7 @@ int main(int argc, char** argv) {
         bool df2_overlap_ctx = false;
         {
             const char* ov_env = ::strata::program::RuntimeConfig::value("STRATA_DF2_OVERLAP_CTX");
-            if (ov_env != nullptr && ov_env[0] == '1' && use_df2 && !multi_gpu && ubtree_mode == 0 &&
+            if (ov_env != nullptr && ov_env[0] == '1' && use_df2 && !multi_gpu && ubtree_mode == 0 && !df2_tree16_cal_cli &&
                 ver.tapping() && df2.device() == ver.device()) {
                 std::string ov_err;
                 if (df2.prepare_spec_ctx(ver.tap_dev(), ov_err) && ver.enable_taps_ready_event(ov_err)) {
@@ -39686,6 +39818,7 @@ int main(int argc, char** argv) {
         }
         const bool draft_on = use_mtp || use_df2;   // some drafter proposes (--draft-fallback none: DFlash2 alone, use_mtp false)
         mem_mark("the verifier and the drafter's binding");
+        if (df2_tree16_cal_cli && !sp.greedy && sp.temperature > 0.0f) sp.gumbel = true;
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
         if (use_mtp) mtp.set_draft_sampling(sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
         ver.set_split(o.spec_split);
@@ -40442,7 +40575,18 @@ int main(int argc, char** argv) {
         int64_t dfr_pos = 0;
         int32_t dfr_anchor = 0;
         strata::spec::TreePlan cur_tree{};
+        strata::spec::TreePlan16 cur_tree16{};
         bool have_tree = false;
+        bool have_tree16 = false;
+#if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
+        std::optional<strata::core::Rtx30SpecSelector> cli_cal_ev;
+        int cli_tree_cap = df2_cal_max_t;
+        if (df2_tree16_cal_cli) {
+            const bool spilling = host_res.empty() ||
+                std::any_of(host_res.begin(), host_res.end(), [](int32_t r) { return r < 0; });
+            cli_cal_ev.emplace(spilling).begin_request(p, true, spilling);
+        }
+#endif
         strata::spec::UbTreeRegimeGate ub_gate{};
         int64_t ub_tree_rounds = 0, ub_fork_rounds = 0, ub_branch_hits = 0, ub_lin_rounds = 0, ub_tree_T_sum = 0;
         const int64_t ubtree_qsa_cap = g.idx_top_k > 0 ? ((int64_t) g.idx_top_k + (int64_t) g.idx_block - 1) : 0;
@@ -40534,8 +40678,9 @@ int main(int argc, char** argv) {
                 cli_bw_spec.observe_draft(b1_ms);
                 cli_bw_draft_ms = b1_ms;
 #if !defined(STRATA_GPU_METAL)
-                if (ubtree_mode > 0 && ubtree_mode != 4 && df2.tree_mode()) { df2.last_tree(cur_tree); have_tree = true; }
-                else { have_tree = false; }
+                if (df2_tree16_cal_cli && df2.tree16_mode()) { df2.last_tree16(cur_tree16); have_tree16 = (cur_tree16.T >= 2); have_tree = false; }
+                else if (ubtree_mode > 0 && ubtree_mode != 4 && df2.tree_mode()) { df2.last_tree(cur_tree); have_tree = true; have_tree16 = false; }
+                else { have_tree = false; have_tree16 = false; }
 #endif
                 for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                 cli_bw_b1_n = std::min<int>((int) drafts.size(), strata::core::Dflash2Drafter::kDrafts);
@@ -40856,8 +41001,11 @@ int main(int argc, char** argv) {
                         for (size_t i = (size_t) strata::core::Dflash2Drafter::kDrafts; i < drafts.size(); ++i) { drafts[i] = 0; dprob[i] = 0.0f; }
                     }
                 }
-                prefetch_df2_ple(ss, outv[(size_t) a_], S_mtp, drafts, dprob, o.draft_conf, o.spec_min_p,
-                                 ubtree_mode > 0 && have_tree ? &cur_tree : nullptr);
+                if (have_tree16)
+                    prefetch_df2_ple(ss, outv[(size_t) a_], S_mtp, drafts, dprob, o.draft_conf, o.spec_min_p, &cur_tree16);
+                else
+                    prefetch_df2_ple(ss, outv[(size_t) a_], S_mtp, drafts, dprob, o.draft_conf, o.spec_min_p,
+                                     ubtree_mode > 0 && have_tree ? &cur_tree : nullptr);
                 return true;
             }
 #endif
@@ -40891,8 +41039,9 @@ int main(int argc, char** argv) {
                     cli_bw_spec.observe_draft(b1_dfr_ms);
                     cli_bw_draft_ms = b1_dfr_ms;
 #if !defined(STRATA_GPU_METAL)
-                    if (ubtree_mode > 0 && ubtree_mode != 4 && df2.tree_mode()) { df2.last_tree(cur_tree); have_tree = true; }
-                    else { have_tree = false; }
+                    if (df2_tree16_cal_cli && df2.tree16_mode()) { df2.last_tree16(cur_tree16); have_tree16 = (cur_tree16.T >= 2); have_tree = false; }
+                    else if (ubtree_mode > 0 && ubtree_mode != 4 && df2.tree_mode()) { df2.last_tree(cur_tree); have_tree = true; have_tree16 = false; }
+                    else { have_tree = false; have_tree16 = false; }
 #endif
                     for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                     cli_bw_prov = {};
@@ -40933,7 +41082,7 @@ int main(int argc, char** argv) {
                 T = strata::spec::choose_window(wr);
             }
             const bool cli_use_bw_ctrl =
-                spec_uses_df2 && draft_on && !first_window && !have_tree &&
+                spec_uses_df2 && draft_on && !first_window && !have_tree && !have_tree16 &&
                 ((o.bw_deep_spec && (cli_bw_avail_k > S_mtp - 1 || cli_bw_b2_n > 0 || cli_bw_avail_k > 7)) ||
                  (cli_spec_dinkelbach && cli_bw_avail_k > 0));
             if (cli_use_bw_ctrl) {
@@ -40997,7 +41146,30 @@ int main(int argc, char** argv) {
                 }
             }
             bool round_is_tree = false;
+            bool round_is_tree16 = false;
+            bool cli_used_tree16_ev = false;
             bool use_tree_tokens = false;
+#if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
+            if (df2_tree16_cal_cli && have_tree16 && t_cycle.empty() && !first_window && !from_sfx &&
+                chain_n == 0 && !gated_proposal && cur_tree16.tok[0] == x) {
+                const int tree_cap = strata::spec::df2_tree_width(std::min({cli_tree_cap, S_mtp, room, cur_tree16.T}));
+                if (tree_cap >= 2) {
+                    cli_cal_ev->set_context(p);
+                    cli_used_tree16_ev = strata::spec::select_tree16_width_policy(true, true, o.draft_conf_set, o.draft_conf) ==
+                                         strata::spec::Tree16WidthPolicy::CalibratedEv;
+                    T = cli_used_tree16_ev ? choose_cal_tree16_T(*cli_cal_ev, cur_tree16, tree_cap, 0.0) : tree_cap;
+                    if (!cur_tree16.is_linear_prefix(T)) {
+                        use_tree_tokens = true;
+                        round_is_tree16 = true;
+                    } else {
+                        for (int i = 1; i < T; ++i) {
+                            drafts[(size_t) (i - 1)] = cur_tree16.tok[i];
+                            dprob[(size_t) (i - 1)] = cur_tree16.reach[i];
+                        }
+                    }
+                }
+            } else
+#endif
             if (ubtree_mode == 4 && !first_window && !from_sfx && chain_n == 0 && !gated_proposal && T >= 2) {
                 const int tree_cap = strata::spec::ubtree_exact_qsa_cap(
                     p, ubtree_qsa_cap, std::min<int>({strata::spec::TreePlan::kMaxT, T, room}));
@@ -41045,7 +41217,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
             if (use_tree_tokens) {
-                for (int i = 0; i < T; ++i) window[(size_t) i] = cur_tree.tok[i];
+                for (int i = 0; i < T; ++i) window[(size_t) i] = round_is_tree16 ? cur_tree16.tok[i] : cur_tree.tok[i];
             } else {
                 window[0] = x;
                 for (int i = 1; i < T; ++i) {
@@ -41102,19 +41274,30 @@ int main(int argc, char** argv) {
             if (df2_overlap_ctx) df2.spec_ctx_cancel();
 #endif
             DraftControl::Ticket cli_ticket{};
-            if(!round_is_tree && !gated_proposal && follow.empty()) {
+            if(!round_is_tree && !round_is_tree16 && !gated_proposal && follow.empty()) {
                 DraftControl::Budget rows{win_cap,0,1};
                 cli_ticket=standalone_control.reserve(rows,{0,1,p,window[0]},
                     DraftControl::source(from_sfx,sfx_cached_src,!first_window && use_mtp,!first_window && spec_uses_df2),window.data(),T,0,chain_n);
                 if(!cli_ticket.id){std::fprintf(stderr,"invalid standalone draft reservation\n");return 1;}
             }
-            const bool run_ok = round_is_tree
+            const bool run_ok = round_is_tree16
+                ? ver.run_tree16(T, cur_tree16, p, decode_pool_fn, &drive, outv.data(), err)
+                : round_is_tree
                 ? ver.run_tree(T, cur_tree, p, decode_pool_fn, &drive, outv.data(), err)
                 : ver.run(T, window.data(), p, decode_pool_fn, &drive, outv.data(), err);
             if (!run_ok) {
                 // The graph of a window size is captured the first time it is used, and the draft source took VRAM: when the capture runs
                 // out of memory the window gets one row narrower (the widths below it are already captured) instead of the run failing.
                 if (T > 2 && !first_window && !gated_proposal && err.find("out of memory") != std::string::npos) {
+#if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
+                    if (round_is_tree16) {
+                        cli_tree_cap = strata::spec::df2_tree_width(T - 1);
+                        --window_hist[(size_t) T];
+                        std::fprintf(stderr, "strata generate: %d-token tree out of VRAM, retrying at T=%d\n", T, cli_tree_cap);
+                        err.clear();
+                        goto retry_round;
+                    }
+#endif
                     standalone_control.cancel(cli_ticket);
                     win_cap = T - 1;
                     --window_hist[(size_t) T];
@@ -41151,7 +41334,19 @@ int main(int argc, char** argv) {
             }
             int a = 0;
             int32_t tree_path[strata::spec::TreePlan::kMaxT] = {};
-            if (round_is_tree) {
+            int32_t tree16_path[strata::spec::TreePlan16::kMaxT] = {};
+            if (round_is_tree16) {
+                int32_t tree16_emitted[strata::spec::TreePlan16::kMaxT] = {};
+                a = strata::spec::walk_tree16_greedy(cur_tree16, T, outv.data(), tree16_path, tree16_emitted);
+                for (int i = 0; i <= a; ++i) {
+                    outv[(size_t) i] = tree16_emitted[i];
+                    window[(size_t) i] = cur_tree16.tok[tree16_path[i]];
+                }
+                ++ub_tree_rounds;
+                if (!cur_tree16.is_linear_prefix(T)) ++ub_fork_rounds;
+                ub_tree_T_sum += T;
+                if (a > 0 && tree16_path[a] != a) ++ub_branch_hits;
+            } else if (round_is_tree) {
                 int32_t tree_emitted[strata::spec::TreePlan::kMaxT] = {};
                 a = strata::spec::walk_tree_greedy(cur_tree, T, outv.data(), tree_path, tree_emitted);
                 for (int i = 0; i <= a; ++i) outv[(size_t) i] = tree_emitted[i];
@@ -41188,7 +41383,9 @@ int main(int argc, char** argv) {
                 adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
             }
             strata::core::progress_at("spec loop: commit", (int64_t) T);
-            const bool com_ok = round_is_tree ? ver.commit_tree(tree_path, a + 1, err) : ver.commit(a + 1, err);
+            const bool com_ok = round_is_tree16
+                ? ver.commit_tree16(tree16_path, a + 1, err)
+                : round_is_tree ? ver.commit_tree(tree_path, a + 1, err) : ver.commit(a + 1, err);
             if (!com_ok) {
                 if (adapt_thr.joinable()) adapt_thr.join();
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -41262,6 +41459,12 @@ int main(int argc, char** argv) {
             p += a + 1;
             const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             total_ms += round_ms;
+#if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
+            if (cli_cal_ev && timed_round) {
+                cli_cal_ev->set_context(win_p);
+                cli_cal_ev->observe(T, round_ms, a, round_is_tree16 || cli_used_tree16_ev, -1.0);
+            }
+#endif
             if (ubtree_mode > 0 && !g_deterministic && !policy.fixed() && timed_round && !from_sfx && round_ms > 0.5 && round_ms < 15.0) {
                 if (ub_warm_n < 8) {
                     ub_warm_tok += (double) (a + 1);
