@@ -246,6 +246,7 @@ inline int sweep() {
     detail::State& s = detail::state();
     if (!s.enabled.load(std::memory_order_acquire)) return 0;
     std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.enabled.load(std::memory_order_relaxed)) return 0;
     detail::purge_locked(s);
     int n = 0;
     for (int tid : detail::task_ids())
@@ -258,6 +259,7 @@ inline void pin_current_thread() {
     detail::State& s = detail::state();
     if (!s.enabled.load(std::memory_order_acquire)) return;
     std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.enabled.load(std::memory_order_relaxed)) return;
     const int tid = detail::self_tid();
     if (s.owned.find(tid) == s.owned.end()) detail::move_locked(s, tid);
 }
@@ -280,7 +282,7 @@ inline void set_enabled(bool on) {
         if (!s.have_plan.load(std::memory_order_acquire)) return;
         s.enabled.store(true, std::memory_order_release);
         (void) sweep();
-    } else {
+    } else if (s.enabled.load(std::memory_order_acquire)) {
         s.enabled.store(false, std::memory_order_release);
         (void) restore();
     }
@@ -451,14 +453,12 @@ inline void note_owned_thread() {
 inline int sweep() {
     detail::WinState& s = detail::state();
     if (!s.enabled.load(std::memory_order_acquire) || !s.have_plan.load(std::memory_order_acquire)) return 0;
-    uint64_t mask = 0;
-    std::vector<uint32_t> owned;
-    {
-        std::lock_guard<std::mutex> lk(s.mu);
-        mask = s.target_mask;
-        owned.assign(s.owned.begin(), s.owned.end());
-    }
+    // Serialize the affinity change itself with restore(), including a worker that saw "on" before disable.
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.enabled.load(std::memory_order_relaxed)) return 0;
+    const uint64_t mask = s.target_mask;
     if (mask == 0) return 0;
+    const std::vector<uint32_t> owned(s.owned.begin(), s.owned.end());
     return strata::platform::win_sweep_threads_affinity(mask, owned.data(), owned.size());
 }
 
@@ -466,25 +466,19 @@ inline void pin_current_thread() {
     detail::WinState& s = detail::state();
     if (!s.enabled.load(std::memory_order_acquire) || !s.have_plan.load(std::memory_order_acquire)) return;
     const uint32_t tid = strata::platform::win_current_tid();
-    uint64_t mask = 0;
-    {
-        std::lock_guard<std::mutex> lk(s.mu);
-        if (s.owned.count(tid)) return;
-        mask = s.target_mask;
-    }
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (!s.enabled.load(std::memory_order_relaxed) || s.owned.count(tid)) return;
+    const uint64_t mask = s.target_mask;
     if (mask != 0) (void) strata::platform::win_set_current_thread_affinity(mask);
 }
 
 inline int restore() {
     detail::WinState& s = detail::state();
     s.enabled.store(false, std::memory_order_release);
-    uint64_t pmask = strata::platform::win_process_affinity_mask();
-    std::vector<uint32_t> owned;
-    {
-        std::lock_guard<std::mutex> lk(s.mu);
-        owned.assign(s.owned.begin(), s.owned.end());
-    }
+    std::lock_guard<std::mutex> lk(s.mu);
+    const uint64_t pmask = strata::platform::win_process_affinity_mask();
     if (pmask == 0) return 0;
+    const std::vector<uint32_t> owned(s.owned.begin(), s.owned.end());
     return strata::platform::win_sweep_threads_affinity(pmask, owned.data(), owned.size());
 }
 
@@ -493,7 +487,7 @@ inline void set_enabled(bool on) {
     if (on) {
         s.enabled.store(true, std::memory_order_release);
         (void) sweep();
-    } else {
+    } else if (s.enabled.load(std::memory_order_acquire)) {
         (void) restore();
     }
 }

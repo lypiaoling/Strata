@@ -64,6 +64,14 @@ struct DevStore {
     int max_in_dim = 0;
     cublasHandle_t blas = nullptr;
 
+    // A short prefill can overlap a batch graph on the same GPU. Its tiled path and
+    // its cuBLAS pack are mutually exclusive on the prompt stream, so reuse that
+    // allocation instead of overwriting the graph's main-stream intermediate.
+    float* prefill_tmp() const {
+        static_assert(4096 * sizeof(__half) >= kMaxRank * sizeof(float));
+        return reinterpret_cast<float*>(d_x_f16);
+    }
+
     void* alloc_dev(size_t bytes, std::string& err) {
         void* p = nullptr;
         if (cudaMalloc(&p, bytes) != cudaSuccess) {
@@ -612,6 +620,7 @@ __global__ void peft_f16_pack_rows_kernel(const uint16_t* __restrict__ src, int 
 PeftLoraRegistry g_reg;
 std::vector<std::vector<HostHook>> g_host_hooks;
 std::vector<float> g_active_scales;
+bool g_scales_dirty = false;   // a failed update may have reached only a subset of the GPUs
 int g_max_in_dim = 4096;
 DevStore g_devs[kMaxDevices];
 
@@ -627,12 +636,6 @@ bool ensure_device_ready(DevStore& st, std::string& err) {
         st.buckets.assign(n_buckets, {});
         st.d_scales = static_cast<float*>(st.alloc_dev((size_t) kPeftMaxAdapters * sizeof(float), err));
         if (!st.d_scales) return false;
-        float zeros[kPeftMaxAdapters] = {};
-        for (size_t i = 0; i < g_active_scales.size() && i < (size_t) kPeftMaxAdapters; ++i) zeros[i] = g_active_scales[i];
-        if (cudaMemcpy(st.d_scales, zeros, sizeof(zeros), cudaMemcpyHostToDevice) != cudaSuccess) {
-            err = "peft_lora: failed to initialize d_scales";
-            return false;
-        }
         for (int s = 0; s < kNumScratchSlots; ++s) {
             st.d_tmp[s] = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(float), err));
             if (!st.d_tmp[s]) return false;
@@ -682,7 +685,8 @@ bool ensure_device_ready(DevStore& st, std::string& err) {
 
     float sc[kPeftMaxAdapters] = {};
     for (size_t i = 0; i < g_active_scales.size() && i < (size_t) kPeftMaxAdapters; ++i) sc[i] = g_active_scales[i];
-    if (cudaMemcpy(st.d_scales, sc, sizeof(sc), cudaMemcpyHostToDevice) != cudaSuccess) {
+    if (cudaMemcpy(st.d_scales, sc, sizeof(sc), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaStreamSynchronize(nullptr) != cudaSuccess) {
         err = "peft_lora: failed to upload active scales";
         return false;
     }
@@ -974,6 +978,7 @@ bool peft_lora_load(const std::string& name, const std::string& path, float defa
 
     DevStore& st = g_devs[cur_device()];
     if (!ensure_device_ready(st, err)) return false;
+    if (default_scale != 0.0f) g_reg.active_mask |= 1u << adapter_idx;
 
     char buf[256];
     std::snprintf(buf, sizeof(buf), "%s (r=%d, %d hooks, %.2f MiB VRAM FP16, default_scale=%g)", name.c_str(), max_rank,
@@ -1033,75 +1038,66 @@ bool peft_lora_parse_spec(const std::string& spec, std::vector<float>& scales, s
 
 bool peft_lora_set_active(const std::vector<float>& scales, std::string& err) {
     if (!g_reg.loaded()) return true;
-    if ((int) scales.size() != g_reg.count()) {
+    if (scales.size() != g_reg.adapters.size() || scales.size() > kPeftMaxAdapters) {
         err = "peft_lora_set_active: scale vector length mismatch";
         return false;
     }
-    if (scales == g_active_scales) return true;
-    g_active_scales = scales;
+    if (!g_scales_dirty && scales == g_active_scales) return true;
 
     float sc[kPeftMaxAdapters] = {};
-    for (size_t i = 0; i < scales.size() && i < (size_t) kPeftMaxAdapters; ++i) sc[i] = scales[i];
+    uint32_t active_mask = 0;
+    for (size_t i = 0; i < scales.size(); ++i) {
+        if (!std::isfinite(scales[i])) {
+            err = "peft_lora_set_active: non-finite scale";
+            return false;
+        }
+        sc[i] = scales[i];
+        if (sc[i] != 0.0f) active_mask |= 1u << i;
+    }
 
     int saved_dev = 0;
-    (void) cudaGetDevice(&saved_dev);
-    bool ok = true;
+    if (cudaGetDevice(&saved_dev) != cudaSuccess) {
+        err = "peft_lora_set_active: cannot get current device";
+        return false;
+    }
+    g_scales_dirty = true;
     for (int d = 0; d < kMaxDevices; ++d) {
         if (!g_devs[d].ready || !g_devs[d].d_scales) continue;
         if (cudaSetDevice(d) != cudaSuccess ||
             cudaDeviceSynchronize() != cudaSuccess ||
-            cudaMemcpy(g_devs[d].d_scales, sc, sizeof(sc), cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaMemcpy(g_devs[d].d_scales, sc, sizeof(sc), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaStreamSynchronize(nullptr) != cudaSuccess) {   // finish pageable H2D before nonblocking verify streams
             err = "peft_lora_set_active: failed updating device " + std::to_string(d);
-            ok = false;
-            break;
+            (void) cudaSetDevice(saved_dev);
+            return false;
         }
     }
-    (void) cudaSetDevice(saved_dev);
-    return ok;
+    if (cudaSetDevice(saved_dev) != cudaSuccess) {
+        err = "peft_lora_set_active: cannot restore current device";
+        return false;
+    }
+    g_active_scales = scales;
+    g_reg.active_mask = active_mask;
+    g_scales_dirty = false;
+    return true;
 }
 
 const std::vector<float>& peft_lora_active_scales() { return g_active_scales; }
 
-static uint32_t peft_active_adapter_mask() {
-    uint32_t m = 0u;
-    const size_t n = std::min(g_active_scales.size(), (size_t) kPeftMaxAdapters);
-    for (size_t i = 0; i < n; ++i) {
-        if (g_active_scales[i] != 0.0f) m |= (1u << i);
-    }
-    return m;
-}
-
 bool peft_lora_has_active(int64_t layer, PeftTarget target) {
-    if (!g_reg.loaded()) return false;
-    return (g_reg.mask(layer, target) & peft_active_adapter_mask()) != 0u;
+    return g_reg.has_target(layer, target);
 }
 
 bool peft_lora_has_active_gdn(int64_t layer) {
-    if (!g_reg.loaded()) return false;
-    const uint32_t am = peft_active_adapter_mask();
-    if (am == 0u) return false;
-    return ((g_reg.mask(layer, PeftTarget::kGdnQkv) | g_reg.mask(layer, PeftTarget::kGdnZ) |
-             g_reg.mask(layer, PeftTarget::kGdnA) | g_reg.mask(layer, PeftTarget::kGdnB) |
-             g_reg.mask(layer, PeftTarget::kGdnOut)) &
-            am) != 0u;
+    return g_reg.has_gdn(layer);
 }
 
 bool peft_lora_has_active_qsa(int64_t layer) {
-    if (!g_reg.loaded()) return false;
-    const uint32_t am = peft_active_adapter_mask();
-    if (am == 0u) return false;
-    return ((g_reg.mask(layer, PeftTarget::kQsaQ) | g_reg.mask(layer, PeftTarget::kQsaK) |
-             g_reg.mask(layer, PeftTarget::kQsaV) | g_reg.mask(layer, PeftTarget::kQsaO)) &
-            am) != 0u;
+    return g_reg.has_qsa(layer);
 }
 
 bool peft_lora_has_active_shared(int64_t layer) {
-    if (!g_reg.loaded()) return false;
-    const uint32_t am = peft_active_adapter_mask();
-    if (am == 0u) return false;
-    return ((g_reg.mask(layer, PeftTarget::kShGate) | g_reg.mask(layer, PeftTarget::kShUp) |
-             g_reg.mask(layer, PeftTarget::kShDown)) &
-            am) != 0u;
+    return g_reg.has_shared(layer);
 }
 
 uint64_t peft_lora_cache_key(const std::vector<float>& scales) {
@@ -1133,13 +1129,13 @@ void peft_lora_free() {
     g_reg = PeftLoraRegistry{};
     g_host_hooks.clear();
     g_active_scales.clear();
+    g_scales_dirty = false;
     g_max_in_dim = 4096;
 }
 
 void peft_lora_add(const float* x, int x_ld, float* y, int y_ld, int64_t layer, PeftTarget target, int n_tok,
                    void* stream, bool in_graph, int scratch_slot) {
-    if (!g_reg.loaded() || n_tok <= 0 || layer < 0 || layer >= g_reg.n_layers) return;
-    if (!g_reg.has_target(layer, target)) return;
+    if (n_tok <= 0 || !g_reg.has_target(layer, target)) return;
     DevStore& st = g_devs[cur_device()];
     if (!st.ready) return;
     const size_t bidx = (size_t) layer * (size_t) PeftTarget::kCount + (size_t) target;
@@ -1147,20 +1143,11 @@ void peft_lora_add(const float* x, int x_ld, float* y, int y_ld, int64_t layer, 
     if (hooks.empty()) return;
 
     const int slot = (scratch_slot >= 0 && scratch_slot < kNumScratchSlots) ? scratch_slot : 0;
-    float* tmp = st.d_tmp[slot];
+    float* tmp = !in_graph && slot == 0 ? st.prefill_tmp() : st.d_tmp[slot];
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
 
     // Prefill large chunks: FP16 Tensor-Core cublasGemmEx with FP32 accumulation
     if (!in_graph && n_tok >= kCublasMinTok && st.blas != nullptr && slot == 0) {
-        bool any_active = false;
-        for (const DevHook& dh : hooks) {
-            if (dh.adapter_idx < (int) g_active_scales.size() && g_active_scales[(size_t) dh.adapter_idx] != 0.0f) {
-                any_active = true;
-                break;
-            }
-        }
-        if (!any_active) return;
-
         cublasSetStream(st.blas, cs);
         const float one = 1.0f, zero = 0.0f;
         for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
@@ -1195,11 +1182,7 @@ void peft_lora_add(const float* x, int x_ld, float* y, int y_ld, int64_t layer, 
     }
 
     for (const DevHook& dh : hooks) {
-        if (!in_graph) {
-            const float s = (dh.adapter_idx < (int) g_active_scales.size()) ? g_active_scales[(size_t) dh.adapter_idx]
-                                                                            : 0.0f;
-            if (s == 0.0f) continue;
-        }
+        if ((g_reg.active_mask & (1u << dh.adapter_idx)) == 0u) continue;
         const float* d_sc = st.d_scales + dh.adapter_idx;
         for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
             const int nt = std::min(kChunkTok, n_tok - t0);
@@ -1212,25 +1195,15 @@ void peft_lora_add(const float* x, int x_ld, float* y, int y_ld, int64_t layer, 
 
 void peft_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int64_t layer, PeftTarget target,
                        int n_tok, void* stream, int scratch_slot) {
-    if (!g_reg.loaded() || n_tok <= 0 || layer < 0 || layer >= g_reg.n_layers) return;
-    if (!g_reg.has_target(layer, target)) return;
+    if (n_tok <= 0 || !g_reg.has_target(layer, target)) return;
     DevStore& st = g_devs[cur_device()];
     if (!st.ready) return;
     const size_t bidx = (size_t) layer * (size_t) PeftTarget::kCount + (size_t) target;
     const auto& hooks = st.buckets[bidx];
     if (hooks.empty()) return;
 
-    bool any_active = false;
-    for (const DevHook& dh : hooks) {
-        if (dh.adapter_idx < (int) g_active_scales.size() && g_active_scales[(size_t) dh.adapter_idx] != 0.0f) {
-            any_active = true;
-            break;
-        }
-    }
-    if (!any_active) return;
-
     const int slot = (scratch_slot >= 0 && scratch_slot < kNumScratchSlots) ? scratch_slot : 0;
-    float* tmp = st.d_tmp[slot];
+    float* tmp = slot == 0 ? st.prefill_tmp() : st.d_tmp[slot];
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr && slot == 0);
     if (use_blas) cublasSetStream(st.blas, cs);

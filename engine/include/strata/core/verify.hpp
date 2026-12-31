@@ -37,6 +37,7 @@
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/loop_adapter.hpp"
 #endif
+#include "strata/kernels/peft_lora.hpp"
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -162,7 +163,7 @@ public:
     /// Returns true if the linear CUDA graph for width T (current sel_long_/ar_off_ mode) is already captured.
     bool linear_graph_ready(int T) const {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-        if (T < 1 || T > strata::kernels::kVerifyLongT) return false;
+        if (T < 1 || T > strata::kernels::kVerifyLongT || !peft_graphs_current()) return false;
         return (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]) != nullptr;
 #else
         (void) T;
@@ -470,6 +471,12 @@ public:
     /// again and reads the buffers where they are now (the output head came back at another address).  Refuses (false)
     /// while a prelaunched window is pending.  `dropped`: how many graphs were destroyed.
     bool drop_window_graphs(int& dropped, std::string& err);
+    /// Check every stage before switching the shared device scale table, even for a same-mask update.
+    bool peft_switch_ready() const {
+        return !prelaunched_ && !fl_active_ && !batch_busy() && !batch_commit_pending_;
+    }
+    /// Between requests, discard all incompatible windows before any stage starts recapturing.
+    bool refresh_peft_graphs(std::string& err);
 
     // ---- PIPELINED WINDOWS (--pipeline-windows, a layer split on two GPUs).  One conversation's windows with the
     // stages overlapped: stage 0 runs window K+1 while stage 1 still runs window K.  The same window as `run`, driven
@@ -643,6 +650,9 @@ public:
 private:
     const GreenPartition* green_ = nullptr;
     RemoteExpertOpt* remote_opt_ = nullptr;
+    // One adapter set per verifier, shared by all widths, tree plans, visits and batch layouts.
+    uint32_t peft_graph_mask_ = 0;
+    bool peft_graphs_current() const { return peft_graph_mask_ == strata::kernels::peft_lora().active_mask; }
     bool capture(int T, std::string& err);
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
@@ -826,6 +836,7 @@ private:
     bool solo_layer_ar_active_ = false;   ///< layer_ar_.active at solo graph capture
     uint64_t solo_layer_ar_mask_ = 0;     ///< layer_ar_.mask at solo graph capture
     void invalidate_solo_graphs();        ///< destroy cached solo graphs when layer_ar_ schedule changes
+    int clear_solo_graphs();              ///< loaded linear and tree banks, stream already idle
     bool device_pcie_fill_solo_ = false;  ///< STRATA_DEVICE_PCIE_FILL=1 solo mode enabled
     bool device_pcie_fill_batch_ = false; ///< STRATA_BATCH_U70=1 batch mode enabled
     uint32_t* h_plan_err_ = nullptr; uint32_t* m_plan_err_ = nullptr;   // set by resident_plan on a -1 (all-resident graph)
