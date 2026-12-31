@@ -6,7 +6,7 @@
 //   * Keeps adapter weights resident in VRAM (~26 MiB per rank-32 QSA adapter) with pre-folded alpha/r scaling.
 //   * Per-request adapter selection & additive stacking/chaining (`lora=none` | `lora=a[:s1],b[:s2]`):
 //       y += sum_k s_k * (x @ A_k^T) @ B_eff_k^T
-//     via a device-side scale table so captured CUDA graphs never require recapture.
+//     via a device-side scale table. Only a change to the set of nonzero adapters requires recapture.
 //   * Orthogonal to --loop-adapter and --control-vector-scaled: composes cleanly with both.
 #pragma once
 
@@ -17,6 +17,7 @@
 namespace strata::kernels {
 
 constexpr int kPeftMaxAdapters = 16;
+static_assert(kPeftMaxAdapters <= 32, "PEFT masks store one bit per adapter");
 
 enum class PeftTarget : int {
     kGdnQkv = 0,
@@ -50,6 +51,7 @@ struct PeftLoraRegistry {
     int64_t n_layers = 0;
     std::vector<PeftAdapterInfo> adapters;
     std::vector<uint32_t> target_mask;  ///< [n_layers * PeftTarget::kCount], bit a => adapter a hooks (layer, target)
+    uint32_t active_mask = 0;           ///< bit a => adapter a has nonzero scale, also the window graph cache key
 
     bool loaded() const { return is_loaded && !adapters.empty(); }
     int count() const { return (int) adapters.size(); }
@@ -60,7 +62,10 @@ struct PeftLoraRegistry {
         return idx < target_mask.size() ? target_mask[idx] : 0u;
     }
 
-    bool has_target(int64_t layer, PeftTarget target) const { return mask(layer, target) != 0u; }
+    // mask() describes resident weights. Dispatch and graph capture use only the active subset.
+    bool has_target(int64_t layer, PeftTarget target) const {
+        return active_mask != 0u && (mask(layer, target) & active_mask) != 0u;
+    }
 
     bool has_gdn(int64_t layer) const {
         return has_target(layer, PeftTarget::kGdnQkv) || has_target(layer, PeftTarget::kGdnZ) ||
@@ -107,13 +112,14 @@ bool peft_lora_replicate(std::string& err);
 ///   "a[:scale],b[:scale],..."    -> stack/chain the named adapters (scale defaults to 1.0f)
 bool peft_lora_parse_spec(const std::string& spec, std::vector<float>& scales, std::string& err);
 
-/// Update device-side active scale vectors across every device holding the adapters (CUDA-graph safe).
+/// Update all device scale tables between requests, then publish the new active mask.
+/// The caller must drain GPU work and join host readers before changing the registry.
 bool peft_lora_set_active(const std::vector<float>& scales, std::string& err);
 
 /// Current active scales (host mirror).
 const std::vector<float>& peft_lora_active_scales();
 
-/// Host-side active-scale queries (for non-graph prefill paths so scale=0.0 stays 0-ULP stock).
+/// Host-side active-scale queries shared by prefill and graph capture.
 bool peft_lora_has_active(int64_t layer, PeftTarget target);
 bool peft_lora_has_active_gdn(int64_t layer);
 bool peft_lora_has_active_qsa(int64_t layer);
@@ -126,7 +132,7 @@ uint64_t peft_lora_cache_key(const std::vector<float>& scales);
 void peft_lora_free();
 
 /// Add stacked PEFT LoRA deltas `y += sum_a s_a * (x @ A_a^T) @ B_eff_a^T` for `n_tok` rows.
-///   `in_graph = true`:  always launches device-scale custom kernels (safe inside captured CUDA graphs).
+///   `in_graph = true`:  launches device-scale custom kernels only for active adapters.
 ///   `in_graph = false`: skips zero-scale adapters on host and uses cuBLAS SGEMM for large `n_tok` (prefill).
 ///   `scratch_slot`:     0 = main stream, 1 = QSA/GDN side_proj stream, 2 = shared-expert side stream.
 void peft_lora_add(const float* x, int x_ld, float* y, int y_ld, int64_t layer, PeftTarget target, int n_tok,

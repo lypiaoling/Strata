@@ -4644,6 +4644,48 @@ namespace {
 // in_shared stop flag live below where the E-9 on_chunk lambda needs the flag, so a file-scope atomic carries it.
 std::atomic<bool> g_prompt_stop_req{false};
 
+#if defined(STRATA_HAVE_DFLASH2)
+// CLI and serve both hint the bonus row, then the surviving drafts. A tree has
+// a different two-token history on each branch, just as in Verifier::run.
+template<class Tree>
+void prefetch_df2_ple(const strata::core::SessionState& ss, int32_t bonus, int cap,
+                      const std::vector<int32_t>& drafts, const std::vector<float>& dprob,
+                      double draft_conf, double min_p, const Tree* tree) {
+    if (!ss.ple.ready()) return;
+    auto hint = [&](int32_t tok, const int32_t* prev) {
+        uint32_t rows[strata::kernels::PLE_N_HEADS];
+        strata::kernels::ngram_rows(&tok, prev, 1, ss.ple.consts, rows);
+        ss.ple.table->prefetch_rows(rows);
+    };
+    int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+    hint(bonus, prev);
+    if (tree && tree->T > 0 && tree->tok[0] == bonus) {
+        for (int u = 1; u < std::min(cap, tree->T); ++u) {
+            const int p1 = tree->parent[u];
+            if (p1 < 0 || p1 >= u) break;
+            const int p2 = tree->parent[p1];
+            if (p2 >= p1) break;
+            prev[0] = p2 < 0 ? ss.ple_prev[1] : tree->tok[p2];
+            prev[1] = tree->tok[p1];
+            hint(tree->tok[u], prev);
+        }
+        return;
+    }
+    strata::spec::WindowRuleIn rule;
+    rule.draft_on = rule.df2_active = true;
+    rule.cap = rule.start = std::min(cap, 1 + (int) std::min(drafts.size(), dprob.size()));
+    rule.draft_conf = draft_conf;
+    rule.spec_min_p = draft_conf > 0.0 ? 0.0 : min_p;
+    rule.dprob = dprob.data();
+    const int width = strata::spec::choose_window_with_cum_tau(rule, 0.0f);
+    for (int t = 1; t < width; ++t) {
+        prev[0] = prev[1];
+        prev[1] = t == 1 ? bonus : drafts[(size_t) t - 2];
+        hint(drafts[(size_t) t - 1], prev);
+    }
+}
+#endif
+
 // STRATA_PEER_AUTONOMOUS runs a window with no host in it (include/strata/core/peer_autonomous_policy.hpp says when that is right):
 // no STRATA_ADAPT_OVERLAP=1 (the window would not wait for the adaptive copies; FORCE does not override), a main card of sm_120
 // (FORCE overrides, for testers: the start never returned on sm_86 / sm_89 pairs), and every expert on one of the two cards (an
@@ -32372,22 +32414,24 @@ int main(int argc, char** argv) {
             const uint64_t want_loop_key = combine_loop_lora_key(
                 strata::kernels::loop_cache_key(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking),
                 strata::kernels::peft_lora_cache_key(req_lora_scales));
-            if (admit_slot >= 0 && strata::kernels::peft_lora().loaded()) {
-                bool active_lora_conflict = false;
-                for (const BSlot& sl : bs) {
-                    if (sl.active && sl.loop_key != want_loop_key) { active_lora_conflict = true; break; }
-                }
-                if (active_lora_conflict) {
-                    std::printf("ERR lora: batch slots share one active adapter stack; wait for active slots to finish before switching\n");
-                    std::fflush(stdout);
-                    continue;
-                }
-            }
 #endif
+            // GEN can run between BGEN rounds too. Live slots share one device scale table.
+            const bool change_lora = strata::kernels::peft_lora().loaded() &&
+                                     req_lora_scales != strata::kernels::peft_lora_active_scales();
+            if (strata::kernels::peft_lora().loaded() && batch_on() &&
+                (change_lora
+#ifdef STRATA_WITH_LOOP
+                 || std::any_of(bs.begin(), bs.end(), [&](const BSlot& sl) { return sl.active && sl.loop_key != want_loop_key; })
+#endif
+                )) {
+                std::printf("ERR lora: batch slots share one active adapter stack; wait for active slots to finish before switching\n");
+                std::fflush(stdout);
+                continue;
+            }
             // the last request's final commit may still be running on the verifier's stream (set_commit_async):
             // everything below reads, restores or zeroes the session from other streams and the host (the end of the
             // last request waited already; this covers a request that ended on an error path)
-            if (!ver.wait_commit(err) || (batch_direct_slot && !ver.commit_slot_prefixes_wait(err))) {
+            if (!ver.wait_commit(err) || ((batch_direct_slot || change_lora) && !ver.commit_slot_prefixes_wait(err))) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
@@ -32395,6 +32439,33 @@ int main(int argc, char** argv) {
 #if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
             st_lap(StartPart::join);
 #endif
+            // Before either cached-slot shortcut, prefill or a verify/lookup window. Same-mask changes
+            // only update device scales. Drop both pipeline parities before capturing any new windows.
+            if (change_lora) {
+                // The command thread owns scale changes. Readers have joined and piped groups drained
+                // before admission. A live graph may wait on host doorbells, so check BEFORE device sync.
+                for (int st = 0; st < n_stages; ++st) {
+                    if (!stage_ver(st).peft_switch_ready() || (pipe && !stage_ver_p(st, 1).peft_switch_ready())) {
+                        std::printf("ERR lora: cannot switch while a verifier has work in flight\n");
+                        return 1;
+                    }
+                }
+                const uint32_t old_mask = strata::kernels::peft_lora().active_mask;
+                if (!strata::kernels::peft_lora_set_active(req_lora_scales, err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return 1;
+                }
+                if (old_mask != strata::kernels::peft_lora().active_mask) {
+                    pl_prepared = false;
+                    for (int st = 0; st < n_stages; ++st) {
+                        if (!stage_ver(st).refresh_peft_graphs(err) ||
+                            (pipe && !stage_ver_p(st, 1).refresh_peft_graphs(err))) {
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
+                    }
+                }
+            }
             direct_slot = -1;
             // STRATA_MTP_ROOM_MIN: this request points the prompt path's ring at the drafter's experts, if it reads
             // enough new tokens and the room applies here.  The open is below, once `read_from` is known: the
@@ -32824,13 +32895,6 @@ int main(int argc, char** argv) {
                     const uint64_t held_loop_key = sl.loop_key;
 #endif
                     if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
-                    if (strata::kernels::peft_lora().loaded()) {
-                        std::string lerr;
-                        if (!strata::kernels::peft_lora_set_active(req_lora_scales, lerr)) {
-                            std::printf("ERR %s\n", lerr.c_str());
-                            return 1;
-                        }
-                    }
                     sl = BSlot{};
                     sl.pad_bias_free = req_bias.empty();
                     sl.ids = std::move(held);
@@ -32936,13 +33000,6 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                     if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
-                    if (strata::kernels::peft_lora().loaded()) {
-                        std::string lerr;
-                        if (!strata::kernels::peft_lora_set_active(req_lora_scales, lerr)) {
-                            std::printf("ERR %s\n", lerr.c_str());
-                            return 1;
-                        }
-                    }
                     std::vector<int32_t> held = std::move(sl.ids);
                     std::vector<ConvCheckpoint> kept = std::move(sl.checks);
                     const bool held_cvec = sl.cvec;
@@ -34331,13 +34388,6 @@ int main(int argc, char** argv) {
             st_lap(StartPart::restore);
 #endif
             if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
-            if (strata::kernels::peft_lora().loaded()) {
-                std::string lerr;
-                if (!strata::kernels::peft_lora_set_active(req_lora_scales, lerr)) {
-                    std::printf("ERR %s\n", lerr.c_str());
-                    return 1;
-                }
-            }
             // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
             // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
             auto off_path = [&](const ConvCheckpoint& c) {
@@ -35356,7 +35406,7 @@ int main(int argc, char** argv) {
                     if (!p.lent.empty()) {
                         // its current loan already covers this: the chunk, the prompt-sized KV stage, and (a fused layout) the tail
 #ifdef STRATA_RTX30_CUDA
-                        const bool rtx30_need_relend = Prefill::rtx30_lm_auto() && p.cache == &xcache &&
+                        const bool rtx30_need_relend = Prefill::rtx30_lm_auto() && p.cache == &xcache && pf_parts.size() == 1 &&
                                                        (tokens > p.lent_chunk || tokens >= 8192) &&
                                                        !p.sp->lm_borrow_fits(std::min<int64_t>(32768, ((tokens + p.lent_chunk - 1) / std::max<int64_t>(p.lent_chunk, 1)) * p.lent_chunk), p.lent_chunk);
                         if (kv_stage_ok && !rtx30_need_relend && (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
@@ -39985,21 +40035,8 @@ int main(int argc, char** argv) {
                     run_df2_chain(p + (a_ + 1), dd, pp);
                 }
                 }
-                if (ss.ple.ready() && ss.ple.table != nullptr) {   // the PLE rows of the next window's tokens, read ahead (as the MTP's draft does)
-                    int n_pf = 0;
-                    const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
-                    for (int t = 1; t < cap && (req_spec_min_p <= 0.0 || dprob[(size_t) t - 1] >= (float) req_spec_min_p); ++t) ++n_pf;
-                    int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-                    auto pf = [&](int32_t tok) {
-                        uint32_t rows16[strata::kernels::PLE_N_HEADS];
-                        strata::kernels::ngram_rows(&tok, prev, 1, ss.ple.consts, rows16);
-                        prev[0] = prev[1];
-                        prev[1] = tok;
-                        ss.ple.table->prefetch_rows(rows16);
-                    };
-                    pf(outv[(size_t) a_]);
-                    for (int i = 0; i < n_pf; ++i) pf(drafts[(size_t) i]);
-                }
+                prefetch_df2_ple(ss, outv[(size_t) a_], S_mtp, drafts, dprob, o.draft_conf, req_spec_min_p,
+                                 srv_ubtree_req && srv_have_tree && !req_mask ? &srv_tree16 : nullptr);
                 return true;
             };
 #else
@@ -44741,61 +44778,11 @@ int main(int argc, char** argv) {
                         for (size_t i = (size_t) strata::core::Dflash2Drafter::kDrafts; i < drafts.size(); ++i) { drafts[i] = 0; dprob[i] = 0.0f; }
                     }
                 }
-                // what the MTP does while it drafts: the PLE rows of the tokens the next window will hold are read ahead
-                // (the window's gather would otherwise wait for them: 1.8 ms a round on strix)
-                if (ss.ple.ready() && ss.ple.table != nullptr) {
-                    if (df2_tree16_cal_cli && have_tree16 && cur_tree16.T >= 1) {
-                        for (int u = 0; u < cur_tree16.T; ++u) {
-                            const int p1 = cur_tree16.parent[u];
-                            int32_t prev[2];
-                            if (p1 < 0) {
-                                prev[0] = ss.ple_prev[0];
-                                prev[1] = ss.ple_prev[1];
-                            } else {
-                                const int p2 = cur_tree16.parent[p1];
-                                prev[0] = (p2 < 0) ? ss.ple_prev[1] : cur_tree16.tok[p2];
-                                prev[1] = cur_tree16.tok[p1];
-                            }
-                            uint32_t rows16[strata::kernels::PLE_N_HEADS];
-                            strata::kernels::ngram_rows(&cur_tree16.tok[u], prev, 1, ss.ple.consts, rows16);
-                            ss.ple.table->prefetch_rows(rows16);
-                        }
-                    } else if (ubtree_mode > 0 && have_tree && cur_tree.T >= 1) {
-                        for (int u = 0; u < cur_tree.T; ++u) {
-                            const int p1 = cur_tree.parent[u];
-                            int32_t prev[2];
-                            if (p1 < 0) {
-                                prev[0] = ss.ple_prev[0];
-                                prev[1] = ss.ple_prev[1];
-                            } else {
-                                const int p2 = cur_tree.parent[p1];
-                                prev[0] = (p2 < 0) ? ss.ple_prev[1] : cur_tree.tok[p2];
-                                prev[1] = cur_tree.tok[p1];
-                            }
-                            uint32_t rows16[strata::kernels::PLE_N_HEADS];
-                            strata::kernels::ngram_rows(&cur_tree.tok[u], prev, 1, ss.ple.consts, rows16);
-                            ss.ple.table->prefetch_rows(rows16);
-                        }
-                    } else {
-                        int n_pf = 0;
-                        const int cap = std::min<int>(S_mtp, (int) drafts.size() + 1);
-                        double chain = 1.0;
-                        for (int t = 1; t < cap; ++t) {
-                            if (o.draft_conf > 0.0) { if ((chain *= (double) dprob[(size_t) t - 1]) < o.draft_conf) break; }
-                            else if (o.spec_min_p > 0.0 && dprob[(size_t) t - 1] < (float) o.spec_min_p) break;
-                            ++n_pf;
-                        }
-                        int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-                        auto pf = [&](int32_t tok) {
-                            uint32_t rows16[strata::kernels::PLE_N_HEADS];
-                            strata::kernels::ngram_rows(&tok, prev, 1, ss.ple.consts, rows16);
-                            prev[0] = prev[1];
-                            prev[1] = tok;
-                            ss.ple.table->prefetch_rows(rows16);
-                        };
-                        pf(outv[(size_t) a_]);
-                        for (int i = 0; i < n_pf; ++i) pf(drafts[(size_t) i]);
-                    }
+                if (df2_tree16_cal_cli && have_tree16 && cur_tree16.T >= 1) {
+                    prefetch_df2_ple(ss, outv[(size_t) a_], S_mtp, drafts, dprob, o.draft_conf, o.spec_min_p, &cur_tree16);
+                } else {
+                    prefetch_df2_ple(ss, outv[(size_t) a_], S_mtp, drafts, dprob, o.draft_conf, o.spec_min_p,
+                                     ubtree_mode > 0 && have_tree ? &cur_tree : nullptr);
                 }
                 return true;
             }

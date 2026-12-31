@@ -1502,6 +1502,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     release_gpu_fn().store(&release_live_verifiers);
     release_gpu_within_fn().store(&release_live_verifiers_within);
     cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
+    peft_graph_mask_ = strata::kernels::peft_lora().active_mask;
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
     provider_ = providers_ ? providers_->at(device_) : nullptr;
     if (!provider_) { err = "verify: missing CUDA provider for stage"; return false; }
@@ -1804,6 +1805,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     // ---- the device arena: the same sequence counted, then carved
     const bool pf_alias_v = strata::core::pf_alias_enabled();
     const bool head_union = strata::core::pf_alias_verify_head_union(pf_alias_v);
+#ifdef STRATA_WITH_LOOP
+    // PEFT can enable alpha/beta after init, even without a loop adapter. Size both passes
+    // of the arena from resident hooks, independent of the startup scales.
+    const auto& peft = strata::kernels::peft_lora();
+    bool need_ab = strata::kernels::loop_adapter().loaded();
+    for (int64_t l = lb_; peft.loaded() && !need_ab && l < le_; ++l)
+        need_ab = peft.mask(l, strata::kernels::PeftTarget::kGdnA) || peft.mask(l, strata::kernels::PeftTarget::kGdnB);
+#endif
     auto carve = [&](Bump& b) {
         auto carve_layer_scratch = [&](Bump& ls) {
             y_ = ls.take<float>(T * ZV);
@@ -1846,9 +1855,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             R_anchor_ = b.take<float>(T * HC * N);
             R_mprev_ = b.take<float>(T * HC * N);
             R_m0_ = la.needs_separate_m0() ? b.take<float>(T * HC * N) : (la.dual_coda ? nullptr : R_mprev_);
+            cd_omega_ = b.take<float>(((uint64_t) T + 3ull) & ~3ull);
+        }
+        if (need_ab) {
             ab_alpha_ = b.take<float>(T * HV);
             ab_beta_ = b.take<float>(T * HV);
-            cd_omega_ = b.take<float>(((uint64_t) T + 3ull) & ~3ull);
         }
 #endif
         mixed_ = b.take<float>(T * N); bo_ = b.take<float>(T * N);
@@ -6564,15 +6575,26 @@ void Verifier::invalidate_solo_graphs() {
     if (device_ < 0 || prelaunched_ != 0) return;
     const OnDevice on_dev(device_);
     if (cs_) (void) cudaStreamSynchronize(cs_);
+    clear_solo_graphs();
+}
+
+int Verifier::clear_solo_graphs() {
+    int dropped = 0;
+    auto drop = [&](cudaGraphExec_t& exec) {
+        if (exec == nullptr) return;
+        (void) cudaGraphExecDestroy(exec);
+        exec = nullptr;
+        ++dropped;
+    };
     for (int s = 0; s < 2; ++s) {
         for (int t = 0; t <= strata::kernels::kVerifyLongT; ++t) {
-            for (cudaGraphExec_t* e : {&exec_[s][t], &exec_nr_[s][t]})
-                if (*e != nullptr) { (void) cudaGraphExecDestroy(*e); *e = nullptr; }
+            drop(exec_[s][t]);
+            drop(exec_nr_[s][t]);
             launched_[s][t] = launched_nr_[s][t] = false;
         }
-        for (int t = 0; t <= strata::spec::TreePlan::kMaxT; ++t) {
-            for (cudaGraphExec_t* e : {&exec_tree_[s][t], &exec_tree_nr_[s][t]})
-                if (*e != nullptr) { (void) cudaGraphExecDestroy(*e); *e = nullptr; }
+        for (int t = 0; t <= kTreeCap; ++t) {
+            drop(exec_tree_[s][t]);
+            drop(exec_tree_nr_[s][t]);
             launched_tree_[s][t] = launched_tree_nr_[s][t] = false;
         }
     }
@@ -6580,6 +6602,30 @@ void Verifier::invalidate_solo_graphs() {
     solo_layer_ar_captured_ = false;
     solo_layer_ar_active_ = false;
     solo_layer_ar_mask_ = 0;
+    return dropped;
+}
+
+bool Verifier::refresh_peft_graphs(std::string& err) {
+    if (peft_graphs_current()) return true;
+    if (!peft_switch_ready()) {
+        err = "verify: cannot switch PEFT adapters with a window or batch commit in flight";
+        return false;
+    }
+    const OnDevice on_device(device_);
+    int dropped = 0;
+    // Synchronizes cs_ and clears linear, tree, cyclic, loop-bypass and direct-slot banks.
+    if (!drop_window_graphs(dropped, err)) return false;
+    // Evict batch layouts with their LRU partners. Standalone commit and deferred save/replay
+    // graphs only consume the recorded rows and have no adapter-dependent nodes.
+    for (auto* bank : {&exec_bm_, &commit_bm_}) {
+        for (auto& kv : *bank)
+            if (kv.second) (void) cudaGraphExecDestroy(kv.second);
+        bank->clear();
+    }
+    bm_used_.clear();
+    bp_state_.batch.clear();
+    peft_graph_mask_ = strata::kernels::peft_lora().active_mask;
+    return true;
 }
 
 #if defined(STRATA_Q4_LITE)
@@ -6694,6 +6740,7 @@ bool Verifier::capture(int T, std::string& err) {
         err = "verify: solo capture cannot execute on a metadata-only session (use batch slot windows)";
         return false;
     }
+    if (!refresh_peft_graphs(err)) return false;
     const auto cap_t0 = std::chrono::steady_clock::now();
     const bool is_tree = has_active_tree();
     cudaGraphExec_t& exec_t = is_tree
@@ -7338,10 +7385,11 @@ bool Verifier::chain_overlap() const {
 
 bool Verifier::prelaunch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
     const OnDevice on_device(device_);
-    prelaunched_ = 0;
+    if (prelaunched_ != 0) { err = "verify: a prelaunched window is pending"; return false; }
     sel_long_ = select_long_on() && pos0 + T >= select_long_at() ? 1 : 0;   // the variant the previous stage captured
+    if (T < 1 || T > max_t_ || !peft_graphs_current()) { err = "verify: invalid prelaunch window or PEFT state"; return false; }
     cudaGraphExec_t exec_t = ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];   // #871: the variant the previous stage refreshed
-    if (T < 1 || T > max_t_ || exec_t == nullptr) { err = "verify: prelaunch before the window was captured"; return false; }
+    if (exec_t == nullptr) { err = "verify: prelaunch before the window was captured"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     if (pos0 + T > ss_->qsa_states[ss_->qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     if (ss_->shared_kv && !shared_kv_prepare_write(*ss_, pos0, T, (void*) cs_, err)) return false;
@@ -7487,6 +7535,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     // the overlapped split launched this stage's window already: keep the graph variant (#871) chosen for it then,
     // or this thread would serve the window as the other variant
+    if (prelaunched_ && (prelaunched_ != T || !peft_graphs_current())) {
+        err = "verify: prelaunched window width or PEFT state changed";
+        return false;
+    }
     const bool pre = prelaunched_ == T;
     prelaunched_ = 0;
     if (!pre && ss.shared_kv && !shared_kv_prepare_write(ss, pos0, T, (void*) cs_, err)) return false;
@@ -7625,10 +7677,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         ? (ar_off_ ? launched_tree_nr_[sel_long_][T] : launched_tree_[sel_long_][T])
         : (ar_off_ ? launched_nr_[sel_long_][T] : launched_[sel_long_][T]);
 #ifdef STRATA_WITH_LOOP
-    const bool dev_pcie_run = device_pcie_fill_active(/*batch_rec=*/false, active_tree_ != nullptr,
+    const bool dev_pcie_run = device_pcie_fill_active(/*batch_rec=*/false, has_active_tree(),
                                                       loop_adapter().loaded() && !bypass_loaded_);
 #else
-    const bool dev_pcie_run = device_pcie_fill_active(/*batch_rec=*/false, active_tree_ != nullptr, /*loop_on=*/false);
+    const bool dev_pcie_run = device_pcie_fill_active(/*batch_rec=*/false, has_active_tree(), /*loop_on=*/false);
 #endif
     const bool layer_ar_ple = strata::core::layer_ar_pre_gather_ple(layer_ar_, ar_on(), do_ple);
     if (!pre && ar_on() && !test_stall && (early_ple_flag_mode() == 1 || (early_ple_flag_mode() == 2 && !graph_launched))) {
@@ -7758,7 +7810,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         (void) cudaStreamQuery(cs_);
 #endif
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
-        if (taps_launch_cb_ && taps_ready_ev_ != nullptr && tap_on_ && !batch_rec_ && active_tree_ == nullptr && T <= kVerifyMaxT
+        if (taps_launch_cb_ && taps_ready_ev_ != nullptr && tap_on_ && !batch_rec_ && !has_active_tree() && T <= kVerifyMaxT
 #if defined(STRATA_VERIFY_HGL)
             && !threaded_launch
 #endif
@@ -8347,27 +8399,11 @@ void Verifier::megakernel_off() {
     const OnDevice on(device_);
     if (cs_) (void) cudaStreamSynchronize(cs_);
     mk_in_graph_ = false;
-    {
-        bool any_tree = false;
-        for (int s = 0; s < 2 && !any_tree; ++s)
-            for (int t = 0; t <= strata::spec::TreePlan::kMaxT; ++t)
-                if (exec_tree_[s][t] != nullptr || exec_tree_nr_[s][t] != nullptr) { any_tree = true; break; }
-        if (!any_tree) {
-            solo_layer_ar_captured_ = false;
-            solo_layer_ar_active_ = false;
-            solo_layer_ar_mask_ = 0;
-        }
-    }
 #ifdef STRATA_WITH_LOOP
     const bool was_bypass = bypass_loaded_;
     if (was_bypass) select_loop_bypass(false);
 #endif
-    for (auto& row : exec_)
-        for (auto& e : row)
-            if (e != nullptr) { (void) cudaGraphExecDestroy(e); e = nullptr; }
-    for (auto& row : exec_nr_)
-        for (auto& e : row)
-            if (e != nullptr) { (void) cudaGraphExecDestroy(e); e = nullptr; }
+    clear_solo_graphs();
 #ifdef STRATA_WITH_LOOP
     for (size_t v = 0; v < cyc_graphs_.size(); ++v) {
         if ((int) v == cyc_loaded_) { cyc_graphs_[v] = CycGraphs{}; continue; }
@@ -10144,28 +10180,7 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
         bank.bp_solo.clear_all();
     };
 #endif
-    for (int s = 0; s < 2; ++s)
-        for (int t = 0; t <= strata::kernels::kVerifyLongT; ++t) {
-            for (cudaGraphExec_t* e : {&exec_[s][t], &exec_nr_[s][t]})
-                if (*e != nullptr) {
-                    (void) cudaGraphExecDestroy(*e);
-                    *e = nullptr;
-                    ++dropped;
-                }
-            launched_[s][t] = launched_nr_[s][t] = false;   // the next graph of that size is a cold first launch again
-        }
-    bp_state_.clear_solo_linear();
-    {
-        bool any_tree = false;
-        for (int s = 0; s < 2 && !any_tree; ++s)
-            for (int t = 0; t <= strata::spec::TreePlan::kMaxT; ++t)
-                if (exec_tree_[s][t] != nullptr || exec_tree_nr_[s][t] != nullptr) { any_tree = true; break; }
-        if (!any_tree) {
-            solo_layer_ar_captured_ = false;
-            solo_layer_ar_active_ = false;
-            solo_layer_ar_mask_ = 0;
-        }
-    }
+    dropped += clear_solo_graphs();
 #ifdef STRATA_WITH_LOOP
     for (size_t v = 0; v < cyc_graphs_.size(); ++v) drop_bank(cyc_graphs_[v], (int) v != cyc_loaded_);
     drop_bank(bypass_graphs_, true);
@@ -10422,7 +10437,7 @@ bool Verifier::prepare(int T, bool& no_vram, std::string& err, int64_t pos0) {
     refresh_ar();
     // A lookup can follow a window of another width or a different conversation.
     if (split_topk_at_) sel_long_ = select_graph(pos0, T, false);
-    if ((ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]) != nullptr) return true;
+    if (peft_graphs_current() && (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]) != nullptr) return true;
     capture_oom_ = false;
     if (capture(T, err)) return true;
     no_vram = capture_oom_;
@@ -10443,6 +10458,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     }
     batch_ple_pending_ = false;
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
+    if (!refresh_peft_graphs(err)) return false;
     const ModelGeometry& g = *g_;
     for (int t = 0; t < S; ++t) {
         SessionState& sx = *slots_[(size_t) rows[t]];
@@ -11585,6 +11601,7 @@ bool Verifier::prestage(int T, const int32_t* tokens, int64_t pos0, const int32_
 bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string& err) {
     const OnDevice on_device(device_);
     if (fl_active_) { err = "verify: a window is already in flight on this verifier"; return false; }
+    if (!peft_graphs_current()) { err = "verify: pipeline needs capture_all after a PEFT switch"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU (#267); restart the engine"; return false; }
     if (T < 1 || T > max_t_ || T > strata::kernels::kVerifyMaxT) { err = "verify: window size out of range"; return false; }
     SessionState& ss = *ss_;

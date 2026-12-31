@@ -47,6 +47,8 @@
 
 #if defined(_WIN32)
 // `PrefetchVirtualMemory` (memoryapi.h, Windows 8+) is the whole point of the change in `gather` below.
+#include "strata/kernels/window_limits.hpp"
+#include <bitset>
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -553,6 +555,48 @@ struct PleTable::Impl {
     strata::ngram::PleReader::Ticket prefetch_tickets[kMaxPrefetch] = {};
     uint32_t prefetch_keys[kMaxPrefetch][PLE_N_HEADS] = {};
     uint8_t prefetch_raw[kMaxPrefetch][PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
+#if defined(_WIN32)
+    // A draft and its verify window can share just some heads. Track exact row IDs under mu,
+    // independently of Direct's tickets. Leave at least half the slots empty for probing.
+    static constexpr size_t kWindowRows = std::max(kMaxPrefetch, (size_t) kWindowMaxT) * PLE_N_HEADS;
+    static constexpr size_t kHintRows = 2 * kWindowRows;  // draft and verify can have disjoint rows
+    uint32_t hint_keys[2 * kHintRows] = {};
+    std::bitset<2 * kHintRows> hint_used;
+    size_t hint_count = 0;
+    void clear_hints() {
+        if (hint_count) hint_used.reset();
+        hint_count = 0;
+    }
+    bool new_hint(uint32_t row) {
+        size_t i = row % hint_used.size();
+        while (hint_used[i]) {
+            if (hint_keys[i] == row) return false;
+            i = (i + 1) % hint_used.size();
+        }
+        if (hint_count == kHintRows) {
+            clear_hints();
+            i = row % hint_used.size();
+        }
+        hint_keys[i] = row;
+        hint_used.set(i);
+        ++hint_count;
+        return true;
+    }
+    void hint_rows(const uint32_t* ids, size_t count, WIN32_MEMORY_RANGE_ENTRY* ranges, bool consume) {
+        const bool track = mode == PleIo::Mmap && !faulted && count <= kWindowRows;
+        ULONG_PTR n = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const uint32_t row = ids[i];
+            if (row >= n_rows || (track && !new_hint(row))) continue;
+            ranges[n].VirtualAddress = (PVOID) (data + (size_t) row * rb);
+            ranges[n].NumberOfBytes = rb;
+            ++n;
+        }
+        // A failed hint must be retried at verify. The actual reads never depend on a hint.
+        if (n && !PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0)) clear_hints();
+        if (consume) clear_hints();
+    }
+#endif
     float scale = 1.0f;               // the FP8 table's one scale
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
     void decode(const uint8_t* row, float* out160) const { fmt->dequant(row, scale, out160); }
@@ -870,6 +914,9 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
 
 void PleTable::wait_prefetches() {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+#if defined(_WIN32)
+    impl_->clear_hints();
+#endif
     if (impl_->n_prefetch == 0) return;
     std::string dummy;
     for (size_t i = 0; i < impl_->n_prefetch; ++i) (void) impl_->reader.collect(impl_->prefetch_tickets[i], dummy);
@@ -911,14 +958,7 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
     if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
 #if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
-        ULONG_PTR n = 0;
-        for (int h = 0; h < PLE_N_HEADS; ++h) {
-            if (rows16[h] >= impl_->n_rows) continue;
-            ranges[n].VirtualAddress = (PVOID) (impl_->data + (size_t) rows16[h] * impl_->rb);
-            ranges[n].NumberOfBytes = impl_->rb;
-            ++n;
-        }
-        if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
+        impl_->hint_rows(rows16, PLE_N_HEADS, ranges, false);
 #else
         for (int h = 0; h < PLE_N_HEADS; ++h) {
             if (rows16[h] >= impl_->n_rows) continue;
@@ -1009,7 +1049,7 @@ void PleTable::read_row(uint32_t row, float* out160) const {
 
 bool PleTable::issue(const uint32_t* rows16) {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
-    wait_prefetches();
+    if (impl_->n_prefetch) wait_prefetches();
     std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
     if (impl_->mode == PleIo::Direct) {
         if (impl_->pending) return false;              // one token in flight per table
@@ -1020,14 +1060,7 @@ bool PleTable::issue(const uint32_t* rows16) {
     if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
 #if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
-        ULONG_PTR n = 0;
-        for (int h = 0; h < PLE_N_HEADS; ++h) {
-            if (rows16[h] >= impl_->n_rows) continue;
-            ranges[n].VirtualAddress = (PVOID) (impl_->data + (size_t) rows16[h] * impl_->rb);
-            ranges[n].NumberOfBytes = impl_->rb;
-            ++n;
-        }
-        if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
+        impl_->hint_rows(rows16, PLE_N_HEADS, ranges, true);
 #else
         for (int h = 0; h < PLE_N_HEADS; ++h) {
             if (rows16[h] >= impl_->n_rows) continue;
@@ -1193,7 +1226,10 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }
-    wait_prefetches();
+    // Direct tickets were handled above. Keep mmap hints until the decode window consumes them.
+#if defined(_WIN32)
+    if (n == 0 || n > Impl::kWindowRows || !g_ple_prefetch) impl_->clear_hints();
+#endif
     // #1984 #1971: a mapped table that is not in the file cache served this loop as serial demand faults, one random
     // 4 KiB page at a time (16 rows a token, 16 x the chunk's tokens for a prompt), and the first chunk of a prompt has
     // only layer 0 to hide it behind: a cold 27 GB table at ~0.2-1 ms a fault is minutes with no progress mark, which
@@ -1206,14 +1242,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         if (impl_->data == nullptr || !g_ple_prefetch || impl_->locked) return;
 #if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
-        ULONG_PTR k = 0;
-        for (size_t i = a; i < b; ++i) {
-            if (rows[i] >= impl_->n_rows) continue;
-            ranges[k].VirtualAddress = (PVOID) (impl_->data + (size_t) rows[i] * impl_->rb);
-            ranges[k].NumberOfBytes = impl_->rb;
-            ++k;
-        }
-        if (k > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), k, ranges, 0);
+        if (b > a) impl_->hint_rows(rows + a, b - a, ranges, true);
 #else
         for (size_t i = a; i < b; ++i) {
             if (rows[i] >= impl_->n_rows) continue;
@@ -1676,15 +1705,7 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
 #if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
-        ULONG_PTR n = 0;
-        for (int h = 0; h < PLE_N_HEADS; ++h) {
-            // Out-of-range rows are handled by `read_row` as zeros and have no address to prefetch.
-            if (rows16[h] >= impl_->n_rows) continue;
-            ranges[n].VirtualAddress = (PVOID) (impl_->data + (size_t) rows16[h] * impl_->rb);
-            ranges[n].NumberOfBytes = impl_->rb;
-            ++n;
-        }
-        if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
+        impl_->hint_rows(rows16, PLE_N_HEADS, ranges, true);
 #else
         for (int h = 0; h < PLE_N_HEADS; ++h) {
             if (rows16[h] >= impl_->n_rows) continue;
