@@ -963,6 +963,7 @@ private:
     float* m_cd_omega_ = nullptr;
 #endif
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
+    bool gather_ple_after_launch(const uint32_t* rows, int n, std::string& err);
     void stage_inputs(int T, const int32_t* tokens, int64_t pos0);
     bool staged_ = false;
     bool copy_used_ = false;
@@ -1062,6 +1063,11 @@ private:
     // fork b063c13 (STRATA_SIDE_MIXER=2): a second branch for the GDN gate projection and the QSA queries' chain
     cudaStream_t side2_ = nullptr;
     cudaEvent_t pfork_ = nullptr, pjoin_ = nullptr;
+    void note_destroy_error(cudaError_t status, const char* op);
+    void destroy_graph(cudaGraph_t graph);
+    void destroy_graph_exec(cudaGraphExec_t exec);
+    bool destroy_error_logged_ = false;
+    bool graph_oom_logged_ = false;
     bool capture_oom_ = false;          // the last capture's instantiate found no VRAM (prepare)
     cudaGraphExec_t commit_exec_ = nullptr;
 

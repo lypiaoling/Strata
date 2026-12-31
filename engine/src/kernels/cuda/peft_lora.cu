@@ -22,7 +22,10 @@
 namespace strata::kernels {
 namespace {
 
-constexpr int kChunkTok = 2048;
+constexpr int kChunkTok = 512;
+constexpr int kTiledTok = 32;
+constexpr int kMinInDim = 4096;
+constexpr size_t kBlasWorkspaceBytes = 1u << 20;
 constexpr int kMaxRank = 256;
 constexpr int kMaxDevices = 64;
 constexpr int kNumScratchSlots = 3;
@@ -58,28 +61,30 @@ struct DevStore {
     std::vector<void*> allocs;
     std::vector<std::vector<DevHook>> buckets;
     float* d_scales = nullptr;                   ///< [kPeftMaxAdapters]
-    float* d_tmp[kNumScratchSlots] = {};         ///< each [kChunkTok * kMaxRank] FP32
+    float* d_tmp[kNumScratchSlots] = {};         ///< each [kTiledTok * kMaxRank] FP32
     __half* d_tmp_f16 = nullptr;                 ///< [kChunkTok * kMaxRank] FP16 for cuBLAS GemmEx
     __half* d_x_f16 = nullptr;                   ///< [kChunkTok * max_in_dim] FP16 for cuBLAS GemmEx
     int max_in_dim = 0;
     cublasHandle_t blas = nullptr;
+    void* blas_workspace = nullptr;
 
     // A short prefill can overlap a batch graph on the same GPU. Its tiled path and
     // its cuBLAS pack are mutually exclusive on the prompt stream, so reuse that
     // allocation instead of overwriting the graph's main-stream intermediate.
     float* prefill_tmp() const {
-        static_assert(4096 * sizeof(__half) >= kMaxRank * sizeof(float));
+        static_assert(kChunkTok * kMinInDim * sizeof(__half) >= kTiledTok * kMaxRank * sizeof(float));
         return reinterpret_cast<float*>(d_x_f16);
     }
 
     void* alloc_dev(size_t bytes, std::string& err) {
-        void* p = nullptr;
-        if (cudaMalloc(&p, bytes) != cudaSuccess) {
-            err = "peft_lora: cudaMalloc(" + std::to_string(bytes) + ") failed";
+        allocs.push_back(nullptr);
+        if (const cudaError_t e = cudaMalloc(&allocs.back(), bytes); e != cudaSuccess) {
+            allocs.pop_back();
+            err = "peft_lora: cudaMalloc(" + std::to_string(bytes) + "): " + cudaGetErrorString(e);
+            if (e == cudaErrorMemoryAllocation) (void) cudaGetLastError();
             return nullptr;
         }
-        allocs.push_back(p);
-        return p;
+        return allocs.back();
     }
 
     __half* upload_f16(const std::vector<uint16_t>& host, std::string& err) {
@@ -93,15 +98,20 @@ struct DevStore {
         return static_cast<__half*>(p);
     }
 
+    void free_since(size_t mark) {
+        while (allocs.size() > mark) {
+            cudaFree(allocs.back());
+            allocs.pop_back();
+        }
+    }
+
     void reset() {
         if (blas) {
             cublasDestroy(blas);
             blas = nullptr;
         }
-        for (void* p : allocs) {
-            if (p) cudaFree(p);
-        }
-        allocs.clear();
+        free_since(0);
+        blas_workspace = nullptr;
         buckets.clear();
         d_scales = nullptr;
         for (int i = 0; i < kNumScratchSlots; ++i) d_tmp[i] = nullptr;
@@ -621,7 +631,6 @@ PeftLoraRegistry g_reg;
 std::vector<std::vector<HostHook>> g_host_hooks;
 std::vector<float> g_active_scales;
 bool g_scales_dirty = false;   // a failed update may have reached only a subset of the GPUs
-int g_max_in_dim = 4096;
 DevStore g_devs[kMaxDevices];
 
 int cur_device() {
@@ -631,42 +640,63 @@ int cur_device() {
 }
 
 bool ensure_device_ready(DevStore& st, std::string& err) {
-    const size_t n_buckets = (size_t) g_reg.n_layers * (size_t) PeftTarget::kCount;
+    // Nothing is published until every hook and the scale table have reached this GPU.
+    struct Upload {
+        DevStore& st;
+        size_t mark;
+        bool committed = false;
+        ~Upload() {
+            if (committed) return;
+            if (st.ready) st.free_since(mark);
+            else st.reset();
+        }
+    } upload{st, st.allocs.size()};
+
+    int max_in_dim = std::max(st.max_in_dim, kMinInDim);
+    for (size_t a = st.uploaded_adapters; a < g_host_hooks.size(); ++a)
+        for (const HostHook& h : g_host_hooks[a]) max_in_dim = std::max(max_in_dim, h.in_dim);
+    __half* x_f16 = st.d_x_f16;
+    if (max_in_dim > st.max_in_dim) {
+        x_f16 = static_cast<__half*>(st.alloc_dev((size_t) kChunkTok * max_in_dim * sizeof(__half), err));
+        if (!x_f16) return false;
+    }
     if (!st.ready) {
-        st.buckets.assign(n_buckets, {});
         st.d_scales = static_cast<float*>(st.alloc_dev((size_t) kPeftMaxAdapters * sizeof(float), err));
         if (!st.d_scales) return false;
-        for (int s = 0; s < kNumScratchSlots; ++s) {
-            st.d_tmp[s] = static_cast<float*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(float), err));
-            if (!st.d_tmp[s]) return false;
+        for (float*& tmp : st.d_tmp) {
+            tmp = static_cast<float*>(st.alloc_dev((size_t) kTiledTok * kMaxRank * sizeof(float), err));
+            if (!tmp) return false;
         }
         st.d_tmp_f16 = static_cast<__half*>(st.alloc_dev((size_t) kChunkTok * kMaxRank * sizeof(__half), err));
         if (!st.d_tmp_f16) return false;
-        st.max_in_dim = std::max(g_max_in_dim, 4096);
-        st.d_x_f16 =
-            static_cast<__half*>(st.alloc_dev((size_t) kChunkTok * (size_t) st.max_in_dim * sizeof(__half), err));
-        if (!st.d_x_f16) return false;
-        if (cublasCreate(&st.blas) != CUBLAS_STATUS_SUCCESS) {
+        st.blas_workspace = st.alloc_dev(kBlasWorkspaceBytes, err);
+        if (!st.blas_workspace) return false;
+        auto setup = [&](cublasStatus_t status, const char* op) {
+            if (status == CUBLAS_STATUS_SUCCESS) return true;
+            err = std::string("peft_lora: ") + op + ": cuBLAS status " + std::to_string((int) status);
+            return false;
+        };
+        if (!setup(cublasCreate(&st.blas), "cublasCreate")) {
             st.blas = nullptr;
-        } else {
-            // Warm up FP16 Tensor-Core GEMM kernels at load time (eliminates ~350 ms first-LoRA cold stall).
-            const float one = 1.0f, zero = 0.0f;
-            cublasGemmEx(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, 16, 16, 16, &one,
-                         st.d_x_f16, CUDA_R_16F, 16, st.d_x_f16, CUDA_R_16F, 16,
-                         &zero, st.d_tmp_f16, CUDA_R_16F, 16, CUBLAS_COMPUTE_32F,
-                         CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-            cudaDeviceSynchronize();
+            return false;
         }
-        st.ready = true;
-    } else if (g_max_in_dim > st.max_in_dim) {
-        st.max_in_dim = g_max_in_dim;
-        st.d_x_f16 =
-            static_cast<__half*>(st.alloc_dev((size_t) kChunkTok * (size_t) st.max_in_dim * sizeof(__half), err));
-        if (!st.d_x_f16) return false;
+        if (!setup(cublasSetWorkspace(st.blas, st.blas_workspace, kBlasWorkspaceBytes), "cublasSetWorkspace"))
+            return false;
+        // Warm up with the same fixed workspace used by prefill.
+        const float one = 1.0f, zero = 0.0f;
+        if (!setup(cublasGemmEx(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, 16, 16, 16, &one,
+                               x_f16, CUDA_R_16F, 16, x_f16, CUDA_R_16F, 16,
+                               &zero, st.d_tmp_f16, CUDA_R_16F, 16, CUBLAS_COMPUTE_32F,
+                               CUBLAS_GEMM_DEFAULT_TENSOR_OP), "cublasGemmEx(warmup)")) return false;
+        if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) {
+            err = std::string("peft_lora: warmup sync: ") + cudaGetErrorString(e);
+            return false;
+        }
     }
 
-    while (st.uploaded_adapters < (int) g_host_hooks.size()) {
-        const int a = st.uploaded_adapters;
+    auto buckets = st.buckets;   // DevHook contains only metadata and device pointers.
+    buckets.resize((size_t) g_reg.n_layers * (size_t) PeftTarget::kCount);
+    for (int a = st.uploaded_adapters; a < (int) g_host_hooks.size(); ++a) {
         for (const HostHook& h : g_host_hooks[(size_t) a]) {
             DevHook dh;
             dh.adapter_idx = a;
@@ -678,9 +708,8 @@ bool ensure_device_ready(DevStore& st, std::string& err) {
             dh.b_eff_t16 = st.upload_f16(h.b_eff_t16, err);
             if (!dh.b_eff_t16) return false;
             const size_t bidx = (size_t) h.layer * (size_t) PeftTarget::kCount + (size_t) h.target;
-            st.buckets[bidx].push_back(dh);
+            buckets[bidx].push_back(dh);
         }
-        ++st.uploaded_adapters;
     }
 
     float sc[kPeftMaxAdapters] = {};
@@ -690,7 +719,47 @@ bool ensure_device_ready(DevStore& st, std::string& err) {
         err = "peft_lora: failed to upload active scales";
         return false;
     }
+    if (st.d_x_f16 && x_f16 != st.d_x_f16) {
+        const auto old = std::find(st.allocs.begin(), st.allocs.end(), st.d_x_f16);
+        if (const cudaError_t e = cudaFree(st.d_x_f16); e != cudaSuccess) {
+            err = std::string("peft_lora: freeing old input scratch: ") + cudaGetErrorString(e);
+            return false;
+        }
+        st.allocs.erase(old);
+    }
+    st.d_x_f16 = x_f16;
+    st.max_in_dim = max_in_dim;
+    st.buckets.swap(buckets);
+    st.uploaded_adapters = (int) g_host_hooks.size();
+    st.ready = true;
+    upload.committed = true;
     return true;
+}
+
+// A failed accumulating GEMM cannot be replayed safely. Match prefill/gemm.cu's fail-fast contract.
+void check_blas(cublasStatus_t status, const char* op) {
+    if (status == CUBLAS_STATUS_SUCCESS) return;
+    std::fprintf(stderr, "peft_lora: %s: cuBLAS status %d\n", op, (int) status);
+    std::exit(1);
+}
+
+void bind_prefill_stream(DevStore& st, cudaStream_t cs) {
+    check_blas(cublasSetStream(st.blas, cs), "cublasSetStream");
+    // cublasSetStream resets the handle's workspace, even for the same stream.
+    check_blas(cublasSetWorkspace(st.blas, st.blas_workspace, kBlasWorkspaceBytes), "cublasSetWorkspace");
+}
+
+void prefill_gemm(DevStore& st, const DevHook& dh, float scale, const __half* x, int x_ld,
+                  float* y, int y_ld, int nt) {
+    const float one = 1.0f, zero = 0.0f;
+    check_blas(cublasGemmEx(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, dh.rank, nt, dh.in_dim, &scale,
+                            dh.a_f16, CUDA_R_16F, dh.in_dim, x, CUDA_R_16F, x_ld,
+                            &zero, st.d_tmp_f16, CUDA_R_16F, dh.rank, CUBLAS_COMPUTE_32F,
+                            CUBLAS_GEMM_DEFAULT_TENSOR_OP), "cublasGemmEx(A)");
+    check_blas(cublasGemmEx(st.blas, CUBLAS_OP_N, CUBLAS_OP_N, dh.out_dim, nt, dh.rank, &one,
+                            dh.b_eff_t16, CUDA_R_16F, dh.out_dim, st.d_tmp_f16, CUDA_R_16F, dh.rank,
+                            &one, y, CUDA_R_32F, y_ld, CUBLAS_COMPUTE_32F,
+                            CUBLAS_GEMM_DEFAULT_TENSOR_OP), "cublasGemmEx(B)");
 }
 
 void launch_tiled_f32(const float* xp, int x_ld, float* yp, int y_ld, const DevHook& dh, float* tmp, const float* d_sc,
@@ -934,7 +1003,6 @@ bool peft_lora_load(const std::string& name, const std::string& path, float defa
         }
 
         max_rank = std::max(max_rank, rank);
-        g_max_in_dim = std::max(g_max_in_dim, in_dim);
         bytes_vram += (uint64_t) (hh.a_f16.size() + hh.b_eff_t16.size()) * sizeof(uint16_t);
         digest = fnv1a_bytes(digest, k.data(), k.size());
         digest = fnv1a_bytes(digest, hh.a_f16.data(), hh.a_f16.size() * sizeof(uint16_t));
@@ -958,11 +1026,6 @@ bool peft_lora_load(const std::string& name, const std::string& path, float defa
         g_reg.is_loaded = true;
     }
     const int adapter_idx = (int) g_reg.adapters.size();
-    for (const HostHook& hh : hooks) {
-        const size_t bidx = (size_t) hh.layer * (size_t) PeftTarget::kCount + (size_t) hh.target;
-        g_reg.target_mask[bidx] |= (1u << adapter_idx);
-    }
-
     PeftAdapterInfo info;
     info.name = name;
     info.path = weights_path.string();
@@ -977,7 +1040,18 @@ bool peft_lora_load(const std::string& name, const std::string& path, float defa
     g_active_scales.push_back(default_scale);
 
     DevStore& st = g_devs[cur_device()];
-    if (!ensure_device_ready(st, err)) return false;
+    if (!ensure_device_ready(st, err)) {
+        g_active_scales.pop_back();
+        g_host_hooks.pop_back();
+        g_reg.adapters.pop_back();
+        if (adapter_idx == 0) g_reg = PeftLoraRegistry{};
+        return false;
+    }
+    for (const HostHook& hh : g_host_hooks.back()) {
+        const size_t bidx = (size_t) hh.layer * (size_t) PeftTarget::kCount + (size_t) hh.target;
+        g_reg.target_mask[bidx] |= (1u << adapter_idx);
+    }
+
     if (default_scale != 0.0f) g_reg.active_mask |= 1u << adapter_idx;
 
     char buf[256];
@@ -1122,7 +1196,7 @@ void peft_lora_free() {
     int saved_dev = 0;
     (void) cudaGetDevice(&saved_dev);
     for (int d = 0; d < kMaxDevices; ++d) {
-        if (!g_devs[d].ready) continue;
+        if (!g_devs[d].ready && g_devs[d].allocs.empty() && !g_devs[d].blas) continue;
         if (cudaSetDevice(d) == cudaSuccess) g_devs[d].reset();
     }
     (void) cudaSetDevice(saved_dev);
@@ -1130,7 +1204,6 @@ void peft_lora_free() {
     g_host_hooks.clear();
     g_active_scales.clear();
     g_scales_dirty = false;
-    g_max_in_dim = 4096;
 }
 
 void peft_lora_add(const float* x, int x_ld, float* y, int y_ld, int64_t layer, PeftTarget target, int n_tok,
@@ -1148,8 +1221,7 @@ void peft_lora_add(const float* x, int x_ld, float* y, int y_ld, int64_t layer, 
 
     // Prefill large chunks: FP16 Tensor-Core cublasGemmEx with FP32 accumulation
     if (!in_graph && n_tok >= kCublasMinTok && st.blas != nullptr && slot == 0) {
-        cublasSetStream(st.blas, cs);
-        const float one = 1.0f, zero = 0.0f;
+        bind_prefill_stream(st, cs);
         for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
             const int nt = std::min(kChunkTok, n_tok - t0);
             const float* xp = x + (size_t) t0 * (size_t) x_ld;
@@ -1166,16 +1238,7 @@ void peft_lora_add(const float* x, int x_ld, float* y, int y_ld, int64_t layer, 
                         xp, x_ld, st.d_x_f16, dh.in_dim, nt);
                     converted_dim = dh.in_dim;
                 }
-                // tmp_f16 [rank, nt] = s * A_f16^T [rank, in_dim] * X_f16 [in_dim, nt] (FP32 compute)
-                cublasGemmEx(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, dh.rank, nt, dh.in_dim, &s,
-                             dh.a_f16, CUDA_R_16F, dh.in_dim, st.d_x_f16, CUDA_R_16F, dh.in_dim,
-                             &zero, st.d_tmp_f16, CUDA_R_16F, dh.rank, CUBLAS_COMPUTE_32F,
-                             CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-                // Y_f32 [out_dim, nt] += B_eff_T_f16 [out_dim, rank] * tmp_f16 [rank, nt] (FP32 compute)
-                cublasGemmEx(st.blas, CUBLAS_OP_N, CUBLAS_OP_N, dh.out_dim, nt, dh.rank, &one,
-                             dh.b_eff_t16, CUDA_R_16F, dh.out_dim, st.d_tmp_f16, CUDA_R_16F, dh.rank,
-                             &one, yp, CUDA_R_32F, y_ld, CUBLAS_COMPUTE_32F,
-                             CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                prefill_gemm(st, dh, s, st.d_x_f16, dh.in_dim, yp, y_ld, nt);
             }
         }
         return;
@@ -1184,8 +1247,8 @@ void peft_lora_add(const float* x, int x_ld, float* y, int y_ld, int64_t layer, 
     for (const DevHook& dh : hooks) {
         if ((g_reg.active_mask & (1u << dh.adapter_idx)) == 0u) continue;
         const float* d_sc = st.d_scales + dh.adapter_idx;
-        for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
-            const int nt = std::min(kChunkTok, n_tok - t0);
+        for (int t0 = 0; t0 < n_tok; t0 += kTiledTok) {
+            const int nt = std::min(kTiledTok, n_tok - t0);
             const float* xp = x + (size_t) t0 * (size_t) x_ld;
             float* yp = y + (size_t) t0 * (size_t) y_ld;
             launch_tiled_f32(xp, x_ld, yp, y_ld, dh, tmp, d_sc, nt, cs);
@@ -1206,11 +1269,11 @@ void peft_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int6
     float* tmp = slot == 0 ? st.prefill_tmp() : st.d_tmp[slot];
     cudaStream_t cs = static_cast<cudaStream_t>(stream);
     const bool use_blas = (n_tok >= kCublasMinTok && st.blas != nullptr && slot == 0);
-    if (use_blas) cublasSetStream(st.blas, cs);
-    const float one = 1.0f, zero = 0.0f;
+    if (use_blas) bind_prefill_stream(st, cs);
+    const int chunk = use_blas ? kChunkTok : kTiledTok;
 
-    for (int t0 = 0; t0 < n_tok; t0 += kChunkTok) {
-        const int nt = std::min(kChunkTok, n_tok - t0);
+    for (int t0 = 0; t0 < n_tok; t0 += chunk) {
+        const int nt = std::min(chunk, n_tok - t0);
         const uint16_t* xp = x_f16 + (size_t) t0 * (size_t) x_ld;
         float* yp = y + (size_t) t0 * (size_t) y_ld;
         if (use_blas) {
@@ -1232,14 +1295,7 @@ void peft_lora_add_f16(const uint16_t* x_f16, int x_ld, float* y, int y_ld, int6
                     x_ptr = st.d_x_f16;
                     x_stride = dh.in_dim;
                 }
-                cublasGemmEx(st.blas, CUBLAS_OP_T, CUBLAS_OP_N, dh.rank, nt, dh.in_dim, &s,
-                             dh.a_f16, CUDA_R_16F, dh.in_dim, x_ptr, CUDA_R_16F, x_stride,
-                             &zero, st.d_tmp_f16, CUDA_R_16F, dh.rank, CUBLAS_COMPUTE_32F,
-                             CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-                cublasGemmEx(st.blas, CUBLAS_OP_N, CUBLAS_OP_N, dh.out_dim, nt, dh.rank, &one,
-                             dh.b_eff_t16, CUDA_R_16F, dh.out_dim, st.d_tmp_f16, CUDA_R_16F, dh.rank,
-                             &one, yp, CUDA_R_32F, y_ld, CUBLAS_COMPUTE_32F,
-                             CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                prefill_gemm(st, dh, s, x_ptr, x_stride, yp, y_ld, nt);
             }
         } else {
             for (const DevHook& dh : hooks) {

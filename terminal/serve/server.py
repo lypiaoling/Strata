@@ -657,18 +657,20 @@ def strip_draft_args(args: list[str], *, exe: str | None = None, backend: str | 
       (NEVER `--spec 1`, which native IQ packs and `--serve` reject with exit 2; NEVER `--lookup-max-t`, which Arc rejects).
     - Hy4.1-Flash (`strata-hy4` / `--engram` / `hy4_flash=True`): strips `--draft`, `--draft-model`, `--draft-max`,
       `--draft-window`, `--draft-tokens`, and passes `--draft off` (prevents rediscovery of orphaned DFly model).
-    - Other dedicated engines (`ling32`, `nemochonk`, `muse`, `dsv41`, `inkling`): strips draft flags and appends no unknown flags.
+    - DeepSeek-V4.1 uses `--dspark off`. Inkling uses `--draft off`.
+    - Ling32, NemoChonk and Muse only strip draft flags.
     """
     raw = [str(a) for a in (args or ())]
     # #12623: --prefill-head-alias requires --mtp or --draft dflash2 with --mtp-draft-vocab; strip it whenever A15 drops drafts.
-    drop_bool = {"--batch-mtp", "--spec-adaptive", "--prefill-head-alias"}
+    drop_bool = {"--batch-mtp", "--spec-adaptive", "--draft-adapt", "--prefill-head-alias"}
     drop_val = {
         "--mtp", "--mtp-auto", "--mtp-q4", "--mtp-hnorm", "--mtp-draft-vocab",
-        "--draft", "--draft-model", "--draft-max", "--draft-window", "--draft-tokens",
-        "--dflash2", "--draft-conf", "--draft-fallback",
-        "--draft-costs", "--draft-costs-key",
+        "--mtp-dir", "--mtp-gguf", "--mtp-depth", "--mtp-adaptive", "--mtp-sample", "--dmtp5", "--spec-pack",
+        "--draft", "--draft-model", "--draft-max", "--draft-window", "--draft-tokens", "--dflash2", "--draft-conf", "--draft-fallback",
+        "--draft-costs", "--draft-costs-key", "--draft-beam", "--draft-cost", "--draft-plain",
+        "--dspark", "--dspark-gguf", "--dspark-conf", "--dspark-block", "--dspark-depth",
         "--spec", "--spec-min-p", "--spec-long-ctx",
-        "--suffix-draft", "--lookup-max-t", "--lookup-chain",
+        "--suffix-draft", "--lookup", "--lookup-max-t", "--lookup-chain",
     }
     out: list[str] = []
     i = 0
@@ -682,17 +684,14 @@ def strip_draft_args(args: list[str], *, exe: str | None = None, backend: str | 
             continue
         out.append(tok)
         i += 1
-    # Hy4 rejects an orphaned DFly model and can rediscover it unless explicitly disabled.
-    is_hy4 = bool(hy4_flash or (exe and hy4_kind.is_hy4_exe(exe)) or "--engram" in raw)
-    if is_hy4:
-        out += ["--draft", "off"]
-        return out
+    if dsv41_kind.is_dsv41_exe(exe) or ("--engram" in raw and ("--dspark" in raw or "--dspark-gguf" in raw)):
+        return out + ["--dspark", "off"]
+    if hy4_flash or hy4_kind.is_hy4_exe(exe) or inkling_kind.is_inkling_exe(exe) or "--engram" in raw:
+        return out + ["--draft", "off"]
     is_other_engine = bool(exe and (
         ling32_kind.is_ling32_exe(exe)
         or nemochonk_kind.is_nemochonk_exe(exe)
         or muse_kind.is_muse_exe(exe)
-        or dsv41_kind.is_dsv41_exe(exe)
-        or inkling_kind.is_inkling_exe(exe)
     ))
     if is_other_engine:
         return out
@@ -7310,6 +7309,21 @@ class Service:
         return 200, {"id_slot": 0, "filename": filename, "n_restored": r["tokens"], "n_read": r["bytes"],
                      "timings": {"restore_ms": r["ms"]}}
 
+    @property
+    def lora_presets(self) -> dict[str, dict]:
+        return self._lora_presets
+
+    @lora_presets.setter
+    def lora_presets(self, presets: dict[str, dict]) -> None:
+        self._lora_presets = presets
+        # Keep the configured spelling for /v1/models and replies.
+        self._lora_preset_names = {name.strip().lower(): name for name in presets}
+
+    def _lora_preset_name(self, asked: str) -> str | None:
+        name = asked.strip()
+        # Preserve exact matches if two configured names differ only in case.
+        return name if name in self.lora_presets else self._lora_preset_names.get(name.lower())
+
     def set_aliases(self, aliases) -> None:
         """#297: the config's `aliases` - a list of names (or one comma-separated string), like llama-server's --alias.
         ValueError for anything else."""
@@ -7326,13 +7340,18 @@ class Service:
         self.aliases = names
 
     def model_names(self) -> list[str]:
-        return [self.model, *self.aliases]
+        # Advertise presets alongside aliases without treating them as base-model aliases.
+        return list(dict.fromkeys([self.model, *self.aliases, *self.lora_presets]))
 
     def model_for(self, req) -> str:
-        """The name to answer with: the request's own when it is the model's name or an alias (#297), else the model's.
-        Other names are still served, as before."""
+        """Prefer an exact model or alias (#297) before matching a preset ignoring case."""
         asked = req.get("model") if isinstance(req, dict) else None
-        return asked if isinstance(asked, str) and asked in self.aliases else self.model
+        if not isinstance(asked, str):
+            return self.model
+        asked = asked.strip()
+        if asked == self.model or asked in self.aliases:
+            return asked
+        return self._lora_preset_name(asked) or self.model
 
     _STRATA_MODEL_PREFIXES = (
         "inkling-2-mini", "hy4-flash", "ling-3.2-air", "muse-glimmer", "qwen3.8-flash-next", "qwen3.6-", "qwen3.5-", "ornith-1.5-",
@@ -7359,10 +7378,10 @@ class Service:
         if not isinstance(asked, str) or not asked.strip():
             return None
         asked_s = asked.strip()
-        names = self.model_names()
-        if asked_s in names:
-            return None
         asked_l = asked_s.lower()
+        if asked_s == self.model or asked_s in self.aliases or asked_l in self._lora_preset_names:
+            return None
+        names = self.model_names()
         loaded_l = {n.strip().lower() for n in names if n}
         if asked_l in loaded_l:
             return None
@@ -7770,6 +7789,13 @@ class Service:
     #: The engine's own words for the Q8_0 tensor-core fault (#6713: `__ldg` on shared memory in the hyper-connection kernels of engine 0.1.66): the known workaround.
     LAYER0_WORDS = ("layer 0 never rang", "operation not supported on global/shared address space")
 
+    _SENSITIVE_SWITCH = re.compile(r"STRATA_\w*(?:KEY|TOKEN|SECRET|PASS|CREDENTIAL|AUTH|COOKIE)", re.I)
+
+    def _engine_archs(self) -> list[str]:
+        info = getattr(self.engine, "info", None) or {}
+        archs = info.get("archs") or info.get("arch") or getattr(self, "_launcher_archs", None) or ()
+        return [archs] if isinstance(archs, str) else list(archs)
+
     def _record_engine_death(self, code) -> int:
         """A15: emit one structured diagnostic line per death and return the count of deaths in the last 24h."""
         eng = self.engine
@@ -7792,11 +7818,17 @@ class Service:
         spawn = getattr(eng, "spawn", None)
         env_idx = _spawn_env_index(spawn) if isinstance(spawn, tuple) else -1
         env_map = spawn[env_idx] if env_idx >= 0 and isinstance(spawn[env_idx], dict) else {}
-        switches = " ".join(f"{k}={v}" for k, v in sorted(env_map.items()) if k.startswith("STRATA_"))[:240]
-        launcher_archs = getattr(self, "_launcher_archs", None) or ()
+        # Filter before truncating or storing the diagnostic. The engine may also echo a switch in its last line.
+        switches = " ".join(f"{k}={v}" for k, v in sorted(env_map.items())
+                            if k.startswith("STRATA_") and not self._SENSITIVE_SWITCH.match(k))[:240]
+        if self._SENSITIVE_SWITCH.search(last_log) or any(
+            v and str(v) in last_log for k, v in env_map.items() if self._SENSITIVE_SWITCH.match(k)
+        ):
+            last_log = "[redacted]"
+        archs = self._engine_archs()
         record = {
             "engine": info.get("version") or getattr(eng, "exe", None) or "unknown",
-            "card": info.get("gpu") or info.get("arch") or (launcher_archs[0] if launcher_archs else None) or getattr(self, "backend", None) or "unknown",
+            "card": info.get("gpu") or (archs[0] if archs else None) or getattr(self, "backend", None) or "unknown",
             "driver": info.get("driver") or "unknown",
             "file": getattr(eng, "model_path", None) or "unknown",
             "exit_code": code,
@@ -7825,9 +7857,7 @@ class Service:
         if not isinstance(spawn, tuple) or len(spawn) < 2:
             return None
         if archs is None:
-            info = getattr(eng, "info", None) or {}
-            a = info.get("arch") or info.get("archs") or getattr(self, "_launcher_archs", None) or ()
-            archs = [a] if isinstance(a, str) else list(a or ())
+            archs = self._engine_archs()
         stage = 1 if deaths_24h == 2 else 2
         cautious_env = cautious_env_for_arch(archs, stage=stage)
         drop_drafts = (not cautious_env) or (deaths_24h >= 3)
@@ -9531,9 +9561,15 @@ class Service:
         if not isinstance(sampling, dict):
             return None
         asked_model = sampling.get("model")
-        if isinstance(asked_model, str) and asked_model in self.lora_presets:
-            return self.lora_presets[asked_model]
-        if isinstance(asked_model, str) and "+" in asked_model and sampling.get("lora") is None:
+        if not isinstance(asked_model, str):
+            return None
+        asked_model = asked_model.strip()
+        if asked_model == self.model or asked_model in self.aliases:
+            return None
+        preset_name = self._lora_preset_name(asked_model)
+        if preset_name is not None:
+            return self.lora_presets[preset_name]
+        if "+" in asked_model and sampling.get("lora") is None:
             loaded_raw = str((getattr(self.engine, "info", None) or {}).get("lora") or "")
             loaded_names = {x.strip() for x in loaded_raw.split(",") if x.strip() and x.strip() != "0"}
             segs = asked_model.split("+")[1:]
@@ -12019,9 +12055,10 @@ def make_handler(svc: Service):
                     if not loaded and (svc.idle_unload_s or getattr(svc.engine, "unloaded", False)):
                         model["status"] = {"value": "unloaded"}   # like llama-server's router: listed, loads on use
                         loaded = True
-                    if svc.aliases:                       # #297: the aliases, and each one listed under its own id
-                        model["aliases"] = list(svc.aliases)
-                    data = [model, *({**model, "id": x, "alias_of": svc.model} for x in svc.aliases)]
+                    aliases = svc.model_names()[1:]       # #297: list aliases and presets under their own ids
+                    if aliases:
+                        model["aliases"] = aliases
+                    data = [model, *({**model, "id": x, "alias_of": svc.model} for x in aliases)]
                     data = data if loaded else []
                     if svc.images is not None:            # the image model: POST /v1/images/generations
                         data.append({"id": svc.images.model, "object": "model", "created": created, "owned_by": "strata",
@@ -14932,17 +14969,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if not isinstance(presets_cfg, dict):
             raise SystemExit("[strata] config lora_presets must be an object mapping model name -> {lora, ...}")
         svc.lora_presets = {str(k).strip(): dict(v) for k, v in presets_cfg.items() if isinstance(v, dict) and str(k).strip()}
-    aliases_cfg = cfg.get("aliases")
-    if svc.lora_presets:
-        extra_aliases = list(svc.lora_presets.keys())
-        if aliases_cfg is None:
-            aliases_cfg = extra_aliases
-        elif isinstance(aliases_cfg, list):
-            aliases_cfg = [*aliases_cfg, *extra_aliases]
-        elif isinstance(aliases_cfg, str):
-            aliases_cfg = [*aliases_cfg.split(","), *extra_aliases]
     try:
-        svc.set_aliases(aliases_cfg)                    # #297: other names the model answers to
+        svc.set_aliases(cfg.get("aliases"))            # #297: other names the model answers to
     except ValueError as e:
         raise SystemExit(f"[strata] config {e}")
     if svc.lora_presets:

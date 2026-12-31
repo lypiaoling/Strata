@@ -2143,7 +2143,7 @@ cudaError_t Dflash2Drafter::clear_ring_tags_gpu(int64_t pos0, int count, cudaStr
 }
 
 void Dflash2Drafter::spec_ctx_launch(cudaEvent_t taps_ready_ev, int n, int64_t pos0) {
-    if (!spec_ctx_ready_ || spec_ctx_in_flight_ || ctx_pending_ || launched_ || has_deferred() || tree_mode_ ||
+    if (!spec_ctx_ready_ || spec_ctx_timed_out_ || spec_ctx_in_flight_ || ctx_pending_ || launched_ || has_deferred() || tree_mode_ ||
         prof_ != nullptr || taps_ready_ev == nullptr || pos0 < 0 || n < 1 || n > kSpecCtxMaxRows ||
         ctx_exec_[n] == nullptr || exec_[0] == nullptr) {
         return;
@@ -2371,9 +2371,7 @@ void Dflash2Drafter::copy_log_state_from(const Dflash2Drafter& src) {
     if (this != &src && log_on_ && !cur_.chunks.empty()) {
         stash_push(std::move(cur_));
     }
-    cur_.hist = src.cur_.hist;
-    cur_.imgs = src.cur_.imgs;
-    cur_.chunks = src.cur_.chunks;
+    cur_ = src.cur_;
     std::memcpy(slot_pos_, src.slot_pos_, sizeof(slot_pos_));
     epoch_ = src.epoch_;
     ring_hi_ = src.ring_hi_;
@@ -2595,7 +2593,7 @@ int64_t Dflash2Drafter::prefix_lcp_with_images(const int32_t* hist, size_t hist_
 }
 
 bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold,
-                                   const ImageKey* imgs, size_t n_imgs) {
+                                   const ImageKey* imgs, size_t n_imgs, uint64_t lora_key) {
     resume = std::max<int64_t>(0, std::min(resume, n));
     if (cold) *cold = false;
     ++ring_stats.requests;
@@ -2606,7 +2604,14 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
     spec_ctx_cancel();
 #endif
-    (void) context_wait(err);
+    if (!context_wait(err)) {
+        std::fprintf(stderr, "strata dflash2: %s\n", err.c_str());
+        return false;
+    }
+    if (cur_.lora_key != lora_key) {
+        clear_deferred();
+        have_ctx_ = 0;
+    }
     const Clock::time_point t0 = Clock::now();
     // Keep only image keys inside [0, n), sorted by token position so prefix comparisons are O(n_imgs).
     std::vector<ImageKey> req_imgs;
@@ -2624,14 +2629,17 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
             if (k.pos >= from_pos && k.pos < lim_pos) dst.push_back(k);
     };
     auto lcp_of = [&](const Lineage& lin) {
+        // Zero is a valid match for a full reread. A different stack must invalidate even at resume == 0.
+        if (lin.lora_key != lora_key) return int64_t{-1};
         return prefix_lcp_with_images(lin.hist.data(), lin.hist.size(), lin.imgs.data(), lin.imgs.size(),
                                       ids, resume, req_imgs.data(), req_imgs.size());
     };
     if (!log_on_) {   // the pre-log rule: a history that does not cover the resumed prefix starts the ring over
         const int64_t lcp = lcp_of(cur_);
-        const bool stale = ring_hi_ > lcp && lcp < resume;
-        if (stale) { ++epoch_; ring_hi_ = 0; }
+        const bool stale = lcp < 0 || (ring_hi_ > lcp && lcp < resume);
+        if (stale) invalidate_ring();
         if (cold) *cold = stale;
+        cur_.lora_key = lora_key;
         cur_.hist.assign(ids, ids + resume);
         cur_.imgs = req_imgs;
         shortlist_reset_live();
@@ -2656,15 +2664,12 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
     if (!covered) {   // another conversation: the live lineage is parked, this one starts empty
         stash_push(std::move(cur_));
         cur_ = Lineage{};
+        cur_.lora_key = lora_key;
         invalidate_ring();
         ++ring_stats.cold_starts;
     } else if ((int64_t) cur_.hist.size() >= resume + 128) {
         // the rows past `resume` are about to be rewritten (a rewound or branching request): keep the old branch as it is, sharing the log's chunks
-        Lineage copy;
-        copy.hist = cur_.hist;
-        copy.imgs = cur_.imgs;
-        copy.chunks = cur_.chunks;
-        stash_push(std::move(copy));
+        stash_push(Lineage(cur_));
     }
     if ((int64_t) cur_.hist.size() > resume) {
         cur_.hist.resize((size_t) resume);
@@ -2892,6 +2897,9 @@ bool Dflash2Drafter::context_async(const float* taps, int64_t n, int64_t pos0, s
 }
 
 bool Dflash2Drafter::context_wait(std::string& err) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    if (spec_ctx_timed_out_) { err = "DFlash2 speculative context drain timed out"; return false; }
+#endif
     if (!ctx_pending_) return true;
     ctx_pending_ = false;
     const OnDevice on_device(device_);
@@ -3260,6 +3268,7 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
             spec_ctx_n_hit = spec_ctx_n_;
         } else {
             spec_ctx_cancel();
+            if (spec_ctx_timed_out_) { err = "DFlash2 speculative context drain timed out"; return false; }
         }
     }
     if (wide && !spec_ctx_hit && df2_wide_commit_graph_on() && !prof_ && !sparse_kv_on_ &&

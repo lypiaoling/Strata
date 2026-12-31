@@ -440,6 +440,7 @@ inline bool configure(const std::string& spec, std::string& err) {
     const uint64_t pmask = strata::platform::win_process_affinity_mask();
     for (int c = 0; c < 64; ++c)
         if ((pmask >> c) & 1ull) s.allowed.push_back(c);
+    s.owned.insert(strata::platform::win_current_tid());   // set_topology may sweep before the host is pinned
     return true;
 }
 

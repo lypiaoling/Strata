@@ -1095,6 +1095,26 @@ void Verifier::diag(std::FILE* f) const {
 }
 
 
+// CUDA may report an earlier asynchronous failure here. Save the first status before
+// another cleanup call overwrites it, and keep releasing the remaining graphs.
+void Verifier::note_destroy_error(cudaError_t status, const char* op) {
+    if (status == cudaSuccess) return;
+    if (!destroy_error_logged_) {
+        destroy_error_logged_ = true;
+        std::fprintf(stderr, "strata verify: GPU %d: %s failed: %s (CUDA %d)\n",
+                     device_, op, cudaGetErrorString(status), (int) status);
+    }
+    (void) cudaGetLastError();
+}
+
+void Verifier::destroy_graph(cudaGraph_t graph) {
+    note_destroy_error(cudaGraphDestroy(graph), "cudaGraphDestroy");
+}
+
+void Verifier::destroy_graph_exec(cudaGraphExec_t exec) {
+    note_destroy_error(cudaGraphExecDestroy(exec), "cudaGraphExecDestroy");
+}
+
 Verifier::~Verifier() {
 #if defined(STRATA_GPU_METAL)
     strata::metal_engine::window_destroy(metal_);
@@ -1118,47 +1138,47 @@ Verifier::~Verifier() {
 #endif
     for (auto& row : exec_)
         for (auto& e : row)
-            if (e) cudaGraphExecDestroy(e);
+            if (e) destroy_graph_exec(e);
     for (auto& row : exec_nr_)
         for (auto& e : row)
-            if (e) cudaGraphExecDestroy(e);
+            if (e) destroy_graph_exec(e);
     for (auto& row : exec_tree_)
         for (auto& e : row)
-            if (e) cudaGraphExecDestroy(e);
+            if (e) destroy_graph_exec(e);
     for (auto& row : exec_tree_nr_)
         for (auto& e : row)
-            if (e) cudaGraphExecDestroy(e);
-    if (commit_tree_exec_) cudaGraphExecDestroy(commit_tree_exec_);
+            if (e) destroy_graph_exec(e);
+    if (commit_tree_exec_) destroy_graph_exec(commit_tree_exec_);
 #ifdef STRATA_WITH_LOOP
     for (size_t v = 0; v < cyc_graphs_.size(); ++v) {   // (the loaded visit's graphs are exec_ / exec_nr_ above)
         if ((int) v == cyc_loaded_) continue;
         for (auto* tab : {&cyc_graphs_[v].exec, &cyc_graphs_[v].exec_nr})
             for (auto& row : *tab)
                 for (auto& e : row)
-                    if (e) cudaGraphExecDestroy(e);
+                    if (e) destroy_graph_exec(e);
     }
     for (auto* tab : {&bypass_graphs_.exec, &bypass_graphs_.exec_nr})
         for (auto& row : *tab)
             for (auto& e : row)
-                if (e) cudaGraphExecDestroy(e);
+                if (e) destroy_graph_exec(e);
 #endif
-    if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
+    if (commit_exec_) destroy_graph_exec(commit_exec_);
 #ifdef STRATA_WITH_LOOP
-    if (bypass_commit_exec_) cudaGraphExecDestroy(bypass_commit_exec_);
+    if (bypass_commit_exec_) destroy_graph_exec(bypass_commit_exec_);
 #endif
     for (auto& kv : exec_bm_)
-        if (kv.second) cudaGraphExecDestroy(kv.second);
+        if (kv.second) destroy_graph_exec(kv.second);
     for (auto& kv : commit_bm_)
-        if (kv.second) cudaGraphExecDestroy(kv.second);
+        if (kv.second) destroy_graph_exec(kv.second);
     for (auto& kv : single_slot_bm_)
-        if (kv.second.exec) cudaGraphExecDestroy(kv.second.exec);
+        if (kv.second.exec) destroy_graph_exec(kv.second.exec);
     for (auto& kv : single_slot_commit_bm_)
-        if (kv.second.exec) cudaGraphExecDestroy(kv.second.exec);
+        if (kv.second.exec) destroy_graph_exec(kv.second.exec);
     if (arena_b_) cudaFree(arena_b_);
     if (h_commitb_) cudaFreeHost(h_commitb_);
     for (auto* m : {&save_bm_, &dcommit_bm_})
         for (auto& kv : *m)
-            if (kv.second) cudaGraphExecDestroy(kv.second);
+            if (kv.second) destroy_graph_exec(kv.second);
     if (dc_arena_) cudaFree(dc_arena_);
     if (h_commitd_) cudaFreeHost(h_commitd_);
     if (qcnt_) cudaFree(qcnt_);
@@ -6616,7 +6636,7 @@ int Verifier::clear_solo_graphs() {
     int dropped = 0;
     auto drop = [&](cudaGraphExec_t& exec) {
         if (exec == nullptr) return;
-        (void) cudaGraphExecDestroy(exec);
+        destroy_graph_exec(exec);
         exec = nullptr;
         ++dropped;
     };
@@ -6653,7 +6673,7 @@ bool Verifier::refresh_peft_graphs(std::string& err) {
     // graphs only consume the recorded rows and have no adapter-dependent nodes.
     for (auto* bank : {&exec_bm_, &commit_bm_}) {
         for (auto& kv : *bank)
-            if (kv.second) (void) cudaGraphExecDestroy(kv.second);
+            if (kv.second) destroy_graph_exec(kv.second);
         bank->clear();
     }
     bm_used_.clear();
@@ -6845,7 +6865,7 @@ bool Verifier::capture(int T, std::string& err) {
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) {
-        if (graph) cudaGraphDestroy(graph);
+        if (graph) destroy_graph(graph);
         err = rerr;
         return false;
     }
@@ -6979,14 +6999,14 @@ bool Verifier::capture(int T, std::string& err) {
     }
 #endif
     const bool made = instantiate_evicting(exec_t, graph, {}, "verify: instantiate: ", err, T, iflags);
-    cudaGraphDestroy(graph);
+    destroy_graph(graph);
     if (!made && capture_oom_ && split_topk_at_ && sel_long_) {
         // Drop only the optional linear graphs. Retry once using the ordinary bank.
         std::fprintf(stderr, "strata verify: no VRAM for split top-k at T=%d, disabling adaptive top-k\n", T);
         for (int t = 1; t <= max_t_; ++t) {
             for (cudaGraphExec_t* e : {&exec_[1][t], &exec_nr_[1][t]})
                 if (*e != nullptr) {
-                    (void) cudaGraphExecDestroy(*e);
+                    destroy_graph_exec(*e);
                     *e = nullptr;
                 }
             launched_[1][t] = launched_nr_[1][t] = false;
@@ -6996,7 +7016,10 @@ bool Verifier::capture(int T, std::string& err) {
         sel_long_ = 0;
         capture_oom_ = false;
         err.clear();
-        return capture(T, err);
+        if (capture(T, err)) return true;
+        std::fprintf(stderr, "strata verify: GPU %d: split top-k OOM retry failed at T=%d: %s\n",
+                     device_, T, err.c_str());
+        return false;
     }
     if (!made) return false;
     if (last_rec_bitplane_ >= 0)
@@ -7202,18 +7225,18 @@ bool Verifier::capture_commit(std::string& err) {
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) {
-        if (graph) cudaGraphDestroy(graph);
+        if (graph) destroy_graph(graph);
         return false;
     }
     if (ce != cudaSuccess) {
-        if (graph) cudaGraphDestroy(graph);
+        if (graph) destroy_graph(graph);
         err = std::string("verify: commit capture: ") + cudaGetErrorString(ce);
         return false;
     }
     // (through the same path as the window graphs: on a full card it frees older batch layouts and retries, and the error
     // it reports is the instantiate's own)
     const bool made = instantiate_evicting(commit_exec_, graph, {}, "verify: commit instantiate: ", err, 0);
-    cudaGraphDestroy(graph);
+    destroy_graph(graph);
     return made;
 }
 
@@ -7487,6 +7510,20 @@ static inline void metal_fold_nf(const uint8_t* scan_rows, bool scan_any, int T,
 }
 #endif
 
+// The graph may already be waiting on flag 1. Release it before a speculative tap reader
+// can wait on the layer event, including when the host table throws instead of returning false.
+bool Verifier::gather_ple_after_launch(const uint32_t* rows, int n, std::string& err) {
+    try {
+        if (ss_->ple.table->gather_batch(rows, (size_t) n, h_ple_, err)) return true;
+    } catch (const std::exception& e) {
+        err = std::string("verify: PLE gather: ") + e.what();
+    } catch (...) {
+        err = "verify: PLE gather failed";
+    }
+    err += released_note(release_gpu_waits(5000));
+    return false;
+}
+
 bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                    std::string& err) {
     if (ss_ == nullptr || ss_->meta_only) {
@@ -7595,7 +7632,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (req_full_logits && bp_state_.solo.get(ar_off_, sel_long_, T)) {
             cudaGraphExec_t& ex = ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T];
             if (ex != nullptr) {
-                (void) cudaGraphExecDestroy(ex);
+                destroy_graph_exec(ex);
                 ex = nullptr;
             }
             (ar_off_ ? launched_nr_ : launched_)[sel_long_][T] = false;
@@ -7895,10 +7932,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             // up before the launch (early_ple_flag_mode)
         } else if (do_ple) {
             const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
-                (void) release_gpu_waits(5000);
-                return false;
-            }
+            if (!gather_ple_after_launch(ple_rows, T, err)) return false;
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
             *flag = 1;
@@ -8048,7 +8082,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // MtpDrafter::draft and Layer 0's attention + router + expert execution!
         if (k == 0 && do_ple && !dev_pcie_run && !layer_ar_ple) {
             const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+            if (!gather_ple_after_launch(ple_rows, T, err)) return false;
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
             ms_host += ms_since(tp);
@@ -8077,6 +8111,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
         if (!ok) return false;
         if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_GPU_METAL)
+        if (!check_null_expert_hits(T, pos0, err)) return false;
+#endif
         if (handoff_failed(err)) return false;   // a middle stage of three or more: its own hand-in
         if ((ar_on() || layer_ar_.active) && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871, as below
             *(volatile uint32_t*) h_plan_err_ = 0;
@@ -8157,6 +8194,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         return false;
     }
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+    if (!check_null_expert_hits(T, pos0, err)) return false;
     if (tp2_rank_ == 1) {
         commit_pending_ = false;
         ++windows;
@@ -8164,6 +8202,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
 #else
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_GPU_METAL)
+    if (!check_null_expert_hits(T, pos0, err)) return false;
+#endif
 #endif
     if (handoff_failed(err)) return false;   // a stale hand-off: nothing of this window is used
     if ((ar_on() || layer_ar_.active) && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871: refresh_ar saw the table whole
@@ -8346,9 +8387,6 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     if (tap_file_ != nullptr && !batch_rec_) tap_write(T, tokens, pos0);
     note_nonfinite(T, nullptr);
-#if defined(STRATA_Q4_LITE) && !defined(STRATA_GPU_METAL)
-    if (!check_null_expert_hits(T, pos0, err)) return false;
-#endif
     // STRATA_LOGITS_DUMP=<path> (debug tap, off by default): the window's logits as the sampler saw them, written
     // AFTER the window (the stream is synchronised above and the graph capture is over, so a plain copy is legal -
     // the same place STRATA_DBG_NAN copies from).  One record is
@@ -8444,12 +8482,12 @@ void Verifier::megakernel_off() {
         for (auto* tab : {&cyc_graphs_[v].exec, &cyc_graphs_[v].exec_nr})
             for (auto& row : *tab)
                 for (auto& e : row)
-                    if (e != nullptr) { (void) cudaGraphExecDestroy(e); e = nullptr; }
+                    if (e != nullptr) { destroy_graph_exec(e); e = nullptr; }
     }
     for (auto* tab : {&bypass_graphs_.exec, &bypass_graphs_.exec_nr})
         for (auto& row : *tab)
             for (auto& e : row)
-                if (e != nullptr) { (void) cudaGraphExecDestroy(e); e = nullptr; }
+                if (e != nullptr) { destroy_graph_exec(e); e = nullptr; }
     if (was_bypass) select_loop_bypass(true);
 #endif
 }
@@ -8783,16 +8821,16 @@ bool Verifier::capture_commit_tree(std::string& err) {
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) {
-        if (graph) cudaGraphDestroy(graph);
+        if (graph) destroy_graph(graph);
         return false;
     }
     if (ce != cudaSuccess) {
-        if (graph) cudaGraphDestroy(graph);
+        if (graph) destroy_graph(graph);
         err = std::string("verify: tree commit capture: ") + cudaGetErrorString(ce);
         return false;
     }
     const bool made = instantiate_evicting(commit_tree_exec_, graph, {}, "verify: tree commit instantiate: ", err, 0);
-    cudaGraphDestroy(graph);
+    destroy_graph(graph);
     return made;
 #endif
 }
@@ -9461,7 +9499,7 @@ bool Verifier::record_batch_window_graph(const int* rows, int S, int hbase, cuda
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok || ce != cudaSuccess) {
         if (graph) {
-            cudaGraphDestroy(graph);
+            destroy_graph(graph);
             graph = nullptr;
         }
         err = !ok ? rerr : std::string("verify: end batch capture: ") + cudaGetErrorString(ce);
@@ -9489,7 +9527,7 @@ bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err
     if (strata::core::chats::priorities() && graph_prio_on()) iflags = cudaGraphInstantiateFlagUseNodePriority;   // each kernel at its stream's priority, as capture() does
 #endif
     const bool made = instantiate_evicting(ex, graph, bk, "verify: batch instantiate: ", err, -1, iflags);
-    cudaGraphDestroy(graph);
+    destroy_graph(graph);
     if (!made) return false;
     if (last_rec_bitplane_ >= 0)
         bp_state_.record_batch(bk, last_rec_bitplane_ != 0);
@@ -9525,7 +9563,7 @@ bool Verifier::capture_batch_single_slot(const int* rows, int S, int hbase, std:
             err = "verify: synchronizing before single-slot layer-AR graph refresh failed";
             return false;
         }
-        (void) cudaGraphExecDestroy(entry.exec);
+        destroy_graph_exec(entry.exec);
         entry.exec = nullptr;
         entry.slot = -1;
         entry.bitplane = -1;
@@ -9542,9 +9580,9 @@ bool Verifier::capture_batch_single_slot(const int* rows, int S, int hbase, std:
             return true;
         },
         [&](cudaGraph_t& graph) -> bool { return record_batch_window_graph(rows, S, hbase, graph, err); },
-        [&](cudaGraph_t graph) { (void) cudaGraphDestroy(graph); },
+        [&](cudaGraph_t graph) { destroy_graph(graph); },
         [&](cudaGraphExec_t exec, cudaGraph_t graph) -> bool { return try_graph_exec_update(exec, graph); },
-        [&](cudaGraphExec_t exec) { (void) cudaGraphExecDestroy(exec); },
+        [&](cudaGraphExec_t exec) { destroy_graph_exec(exec); },
         [&](cudaGraphExec_t& exec, cudaGraph_t graph) -> bool {
             return instantiate_evicting(exec, graph, empty_keep, "verify: single-slot batch instantiate: ",
                                         err, -1, 0, &skey);
@@ -9818,14 +9856,14 @@ bool Verifier::record_commit_batch_graph(const int* rows, int S, int hbase, cuda
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) {
         if (graph) {
-            cudaGraphDestroy(graph);
+            destroy_graph(graph);
             graph = nullptr;
         }
         return false;
     }
     if (ce != cudaSuccess) {
         if (graph) {
-            cudaGraphDestroy(graph);
+            destroy_graph(graph);
             graph = nullptr;
         }
         err = std::string("verify: batch commit capture: ") + cudaGetErrorString(ce);
@@ -9841,7 +9879,7 @@ bool Verifier::capture_commit_batch(const int* rows, int S, int hbase, std::stri
     cudaGraph_t graph = nullptr;
     if (!record_commit_batch_graph(rows, S, hbase, graph, err)) return false;
     const bool made = instantiate_evicting(cex, graph, bkey(rows, S, hbase), "verify: batch commit instantiate: ", err);
-    cudaGraphDestroy(graph);
+    destroy_graph(graph);
     return made;
 }
 
@@ -9861,9 +9899,9 @@ bool Verifier::capture_commit_batch_single_slot(const int* rows, int S, int hbas
             return true;
         },
         [&](cudaGraph_t& graph) -> bool { return record_commit_batch_graph(rows, S, hbase, graph, err); },
-        [&](cudaGraph_t graph) { (void) cudaGraphDestroy(graph); },
+        [&](cudaGraph_t graph) { destroy_graph(graph); },
         [&](cudaGraphExec_t exec, cudaGraph_t graph) -> bool { return try_graph_exec_update(exec, graph); },
-        [&](cudaGraphExec_t exec) { (void) cudaGraphExecDestroy(exec); },
+        [&](cudaGraphExec_t exec) { destroy_graph_exec(exec); },
         [&](cudaGraphExec_t& exec, cudaGraph_t graph) -> bool {
             return instantiate_evicting(exec, graph, empty_keep, "verify: single-slot batch commit instantiate: ",
                                         err, -1, 0, &skey);
@@ -9934,12 +9972,12 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
         cudaGraph_t graph = nullptr;
         const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
         if (!ok || ce != cudaSuccess) {
-            if (graph) cudaGraphDestroy(graph);
+            if (graph) destroy_graph(graph);
             if (ok) err = std::string(what) + cudaGetErrorString(ce);
             return false;
         }
         const bool made = instantiate_evicting(ex, graph, key, what, err);
-        cudaGraphDestroy(graph);
+        destroy_graph(graph);
         return made;
     };
     // the save: the window's rows [0, S) of the scratch the commit replays -> the group's saved rows [hbase, +S)
@@ -10153,12 +10191,12 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
         }
         auto sb = single_slot_bm_.find(old_skey);
         if (sb != single_slot_bm_.end()) {
-            if (sb->second.exec) cudaGraphExecDestroy(sb->second.exec);
+            if (sb->second.exec) destroy_graph_exec(sb->second.exec);
             single_slot_bm_.erase(sb);
         }
         auto sc = single_slot_commit_bm_.find(old_skey);
         if (sc != single_slot_commit_bm_.end()) {
-            if (sc->second.exec) cudaGraphExecDestroy(sc->second.exec);
+            if (sc->second.exec) destroy_graph_exec(sc->second.exec);
             single_slot_commit_bm_.erase(sc);
         }
         single_slot_used_.erase(old_skey);
@@ -10170,13 +10208,13 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
         return false;
     }
     const auto old_key = old->first;
-    if (old->second) cudaGraphExecDestroy(old->second);
+    if (old->second) destroy_graph_exec(old->second);
     exec_bm_.erase(old);
     bm_used_.erase(old_key);
     bp_state_.erase_batch(old_key);
     auto commit_old = commit_bm_.find(old_key);
     if (commit_old != commit_bm_.end()) {
-        if (commit_old->second) cudaGraphExecDestroy(commit_old->second);
+        if (commit_old->second) destroy_graph_exec(commit_old->second);
         commit_bm_.erase(commit_old);
     }
     evicted = true;
@@ -10202,7 +10240,7 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
                 if (destroy) {
                     for (cudaGraphExec_t* e : {&bank.exec[s][t], &bank.exec_nr[s][t]})
                         if (*e != nullptr) {
-                            (void) cudaGraphExecDestroy(*e);
+                            destroy_graph_exec(*e);
                             *e = nullptr;
                             ++dropped;
                         }
@@ -10222,14 +10260,14 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
 #endif
     for (auto& kv : single_slot_bm_) {
         if (kv.second.exec != nullptr) {
-            (void) cudaGraphExecDestroy(kv.second.exec);
+            destroy_graph_exec(kv.second.exec);
             ++dropped;
         }
     }
     single_slot_bm_.clear();
     for (auto& kv : single_slot_commit_bm_) {
         if (kv.second.exec != nullptr) {
-            (void) cudaGraphExecDestroy(kv.second.exec);
+            destroy_graph_exec(kv.second.exec);
             ++dropped;
         }
     }
@@ -10273,7 +10311,7 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
         return false;
     }
     cudaGraphExec_t& e = ar_off_ ? exec_nr_[sel_long_][victim] : exec_[sel_long_][victim];
-    cudaGraphExecDestroy(e);
+    destroy_graph_exec(e);
     e = nullptr;
     (ar_off_ ? launched_nr_ : launched_)[sel_long_][victim] = false;   // the next graph of that size is a cold first launch again
     bp_state_.clear_solo_entry(ar_off_, sel_long_, victim);
@@ -10413,6 +10451,11 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
 #endif
     cudaGraphExec_t got = nullptr;
     cudaError_t ie = cudaGraphInstantiate(&got, graph, flags);
+    if (ie == cudaErrorMemoryAllocation && !graph_oom_logged_) {
+        graph_oom_logged_ = true;
+        std::fprintf(stderr, "strata verify: GPU %d: %s%s (CUDA %d, T=%d, bank=%d) before OOM recovery\n",
+                     device_, what, cudaGetErrorString(ie), (int) ie, keep_t, sel_long_);
+    }
     // Never evict a working graph to instantiate the optional split top-k graph.
     if (ie == cudaErrorMemoryAllocation && keep_t > 0 && split_topk_at_ && sel_long_) {
         capture_oom_ = true;
@@ -10451,6 +10494,9 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
         if (capture_oom_) (void) cudaGetLastError();
         got = nullptr;
         err = std::string(what) + cudaGetErrorString(ie);
+        if (freed + freed_sizes > 0)
+            std::fprintf(stderr, "strata verify: GPU %d: OOM retry failed after %d evictions: %s (CUDA %d)\n",
+                         device_, freed + freed_sizes, err.c_str(), (int) ie);
         return false;
     }
     ex = got;
@@ -10470,7 +10516,7 @@ bool Verifier::prepare(int T, bool& no_vram, std::string& err, int64_t pos0) {
     const OnDevice on_device(device_);
     refresh_ar();
     // A lookup can follow a window of another width or a different conversation.
-    if (split_topk_at_) sel_long_ = select_graph(pos0, T, false);
+    sel_long_ = select_graph(pos0, T, false);
     if (peft_graphs_current() && (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]) != nullptr) return true;
     capture_oom_ = false;
     if (capture(T, err)) return true;
@@ -10680,22 +10726,12 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         if (ss_->ple.ready() && ple_stage()) {
             if (batch_ple_pending_) {
                 const Clock::time_point tp = Clock::now();
-                bool ok = false;
-                try {
-                    ok = ss_->ple.table->gather_batch(batch_ple_rows_.data(), (size_t) S, h_ple_, err);
-                } catch (const std::exception& e) {
-                    err = std::string("verify batch: PLE gather: ") + e.what();
-                } catch (...) {
-                    err = "verify batch: PLE gather failed";
-                }
+                const bool ok = gather_ple_after_launch(batch_ple_rows_.data(), S, err);
                 const double gather_ms = ms_since(tp);
                 ms_host += gather_ms;
                 batch_ple_pending_ = false;
                 if (prof_on_) std::fprintf(stderr, "strata verify: batch PLE overlap gather %.3f ms (%d rows)\n", gather_ms, S);
-                if (!ok) {
-                    err += released_note(release_gpu_waits(5000));
-                    return false;
-                }
+                if (!ok) return false;
             }
             std::atomic_thread_fence(std::memory_order_seq_cst);
             strata_store_fence();
@@ -10711,13 +10747,13 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         }
         if (prof_on_) collect_profile();
         ++windows;
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_GPU_METAL)
+        if (!check_null_expert_hits(S, last_pos_b_[0], err)) return false;
+#endif
         if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
         if (!sample_rows(S, err)) return false;
         for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
         note_nonfinite(S, last_pos_b_);
-#if defined(STRATA_Q4_LITE) && !defined(STRATA_GPU_METAL)
-        if (!check_null_expert_hits(S, last_pos_b_[0], err)) return false;
-#endif
         progress_at("decode");
         progress_beat();
         return true;
@@ -10791,13 +10827,13 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     }
     if (prof_on_) collect_profile();
     ++windows;
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_GPU_METAL)
+    if (!check_null_expert_hits(S, last_pos_b_[0], err)) return false;
+#endif
     if (le_ < g.n_layers) return next_ == nullptr || next_->run_slot_rows(rows, S, tokens, pos, pool, next_user_, out, err);
     if (!sample_rows(S, err)) return false;
     for (int t = 0; t < S; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     note_nonfinite(S, last_pos_b_);
-#if defined(STRATA_Q4_LITE) && !defined(STRATA_GPU_METAL)
-    if (!check_null_expert_hits(S, last_pos_b_[0], err)) return false;
-#endif
     progress_at("decode");
     progress_beat();
     return true;
@@ -11482,12 +11518,16 @@ bool Verifier::check_null_expert_hits(int T, int64_t pos0, std::string& err) {
     (void) T; (void) pos0; (void) err;
     return true;
 #else
-    if (h_null_hits_ == nullptr) return true;
-    const uint32_t hits = h_null_hits_[0];
-    if (hits == 0u) return true;
-    h_null_hits_[0] = 0u;
+    uint32_t hits = 0u;
+    if (h_null_hits_ != nullptr) {
+        hits = h_null_hits_[0];
+        if (hits == 0u) return true;
+        h_null_hits_[0] = 0u;
+    }
+    // The device counter is also updated when the host mapping is unavailable.
     const uint32_t sym_hits = strata::kernels::native_expert_null_hits_take();
     const uint32_t total_hits = sym_hits > hits ? sym_hits : hits;
+    if (total_hits == 0u) return true;
     std::fprintf(stderr, "strata verify ERR (F3): decode null-expert pointer guard tripped %u time(s) in window "
                          "(T=%d, pos0=%lld, layers=[%lld..%lld), gpu=%d) — refusing silent zero output\n",
                  total_hits, T, (long long) pos0, (long long) lb_, (long long) le_, device_);
@@ -11728,7 +11768,7 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
     auto gather_ple = [&]() -> bool {
         if (!fl_ple_) return true;
         const Clock::time_point tp = Clock::now();
-        if (!ss.ple.table->gather_batch(pl_ple_rows_.data(), (size_t) T, h_ple_, err)) return false;
+        if (!gather_ple_after_launch(pl_ple_rows_.data(), T, err)) return false;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         strata_store_fence();
         ms_host += ms_since(tp);
@@ -11854,8 +11894,11 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
         err = "verify: the resident plan met an expert that is not in VRAM (the residency table changed during the window)";
         return false;
     }
-    if (le_ < g.n_layers) return true;   // an earlier stage: the hand-off is written
     const int T = fl_T_;
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_GPU_METAL)
+    if (!check_null_expert_hits(T, last_pos0_, err)) return false;
+#endif
+    if (le_ < g.n_layers) return true;   // an earlier stage: the hand-off is written
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
         ensure_full_logits(T, false);   // run()'s host-side sampling, Philox(seed, pos0 + t)
@@ -11871,9 +11914,6 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     if (out != nullptr)
         for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     note_nonfinite(T, nullptr);
-#if defined(STRATA_Q4_LITE) && !defined(STRATA_GPU_METAL)
-    if (!check_null_expert_hits(T, last_pos0_, err)) return false;
-#endif
     progress_beat();
     return true;
 }

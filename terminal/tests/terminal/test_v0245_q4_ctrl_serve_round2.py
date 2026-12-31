@@ -116,6 +116,41 @@ class TestA15FaultClassificationAndFallback(unittest.TestCase):
         self.assertNotIn("--lookup-max-t", stripped)
         self.assertIn("--native", stripped)
 
+    def test_dedicated_engine_restart_args(self):
+        for exe, base, draft, off in (
+            ("strata-dsv41", ["--model", "d.gguf", "--engram", "e.gguf"],
+             ["--dspark-gguf", "s.gguf", "--dspark", "auto"], ["--dspark", "off"]),
+            ("strata-hy4", ["--native", "h.gguf", "--engram", "e.gguf"],
+             ["--draft", "dfly2", "--draft-model", "draft.gguf"], ["--draft", "off"]),
+            ("strata-inkling2", ["--native", "i.gguf"],
+             ["--draft", "dflash2", "--draft-beam", "1", "--draft-adapt"], ["--draft", "off"]),
+            ("strata-nemochonk", ["--model", "n.gguf"],
+             ["--mtp", "1", "--mtp-dir", "/mtp", "--mtp-gguf", "m.gguf", "--mtp-depth", "3", "--lookup", "4"], []),
+        ):
+            with self.subTest(exe=exe):
+                stripped = server.strip_draft_args(base + draft + ["--serve"], exe=exe)
+                self.assertEqual(stripped, base + ["--serve"] + off)
+                self.assertEqual(server.strip_draft_args(stripped, exe=exe), stripped)
+
+    def test_death_diagnostic_excludes_credentials_and_prefers_archs(self):
+        svc = server.Service.__new__(server.Service)
+        env = {"STRATA_API_KEY": "private-key", "STRATA_HF_TOKEN": "private-token",
+               "STRATA_Secret": "private-secret", "STRATA_PASSWORD": "private-pass", "STRATA_SAFE": "1"}
+        svc.engine = SimpleNamespace(
+            info={"arch": "gfx1200", "archs": ["gfx1201", "gfx1101"]},
+            spawn=("strata", [], "/cwd", "/log", env, False, None), last_err="ERR invalid private-key",
+        )
+        with mock.patch("builtins.print") as printed:
+            svc._record_engine_death(1)
+        record = svc._last_death_record
+        self.assertEqual(record["switches"], "STRATA_SAFE=1")
+        self.assertEqual(record["card"], "gfx1201")
+        self.assertNotIn("private-", str(record))
+        self.assertNotIn("private-", str(printed.call_args))
+        self.assertEqual(env["STRATA_API_KEY"], "private-key")
+        self.assertEqual(svc._apply_cautious_fallback(2)["env"],
+                         {"STRATA_R9700_Q4_EXACT": "1", "STRATA_GFX11_WMMA_DEFAULTS": "0"})
+
     def test_second_death_applies_cautious_fallback(self):
         svc = server.Service.__new__(server.Service)
         svc.backend = "hip"
@@ -148,6 +183,23 @@ class TestA15FaultClassificationAndFallback(unittest.TestCase):
         self.assertEqual(svc.engine.spawn[4].get("STRATA_R9700_Q4"), "0")
         self.assertNotIn("--mtp", svc.engine.spawn[1])
         self.assertEqual(svc.engine.spawn[1][svc.engine.spawn[1].index("--spec") + 1], "2")
+
+
+class TestLoraPresetRouting(unittest.TestCase):
+    def test_exact_base_and_alias_precede_case_insensitive_presets(self):
+        svc = server.Service.__new__(server.Service)
+        svc.model = "Base"
+        svc.set_aliases(["Local", "Base+off"])
+        svc.lora_presets = {"BASE": {"lora": "a"}, "LOCAL": {"lora": "b"}}
+        self.assertEqual(svc.model_names(), ["Base", "Local", "Base+off", "BASE", "LOCAL"])
+        for name in ("Base", "Local", "Base+off"):
+            req = {"model": name}
+            self.assertIsNone(svc._resolve_lora_preset(req))
+            self.assertEqual(svc.model_for(req), name)
+        for name in ("BASE", "base", "LOCAL", "local"):
+            req = {"model": name}
+            self.assertEqual(svc._resolve_lora_preset(req), svc.lora_presets[name.upper()])
+            self.assertEqual(svc.model_for(req), name.upper())
 
 
 class TestA21A22A23(unittest.TestCase):
