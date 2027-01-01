@@ -78,8 +78,12 @@ inline Weights decode(const uint8_t* w, int k, __m256i table, __m256i sc) {
 }
 
 // Keep the sign on the activation, including the original int8 wrap at -128.
+inline __m256i products_preabs(__m256i abs_w, __m256i w, __m256i a) {
+    return _mm256_maddubs_epi16(abs_w, _mm256_sign_epi8(a, w));
+}
+
 inline __m256i products(__m256i w, __m256i a) {
-    return _mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(a, w));
+    return products_preabs(_mm256_abs_epi8(w), w, a);
 }
 
 inline void accumulate(Pair& sum, const Weights& w, const Pair& a) {

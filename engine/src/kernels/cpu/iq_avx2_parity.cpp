@@ -21,6 +21,10 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/quant/dot.hpp"
+
+#define GGML_COMMON_DECL_CPP
+#include "strata/quant/strata-quant-common.h"
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -36,7 +40,9 @@
 #include <intrin.h>
 #else
 #include <cpuid.h>
+#if defined(__linux__)
 #include <sched.h>
+#endif
 #endif
 
 #include <algorithm>
@@ -47,6 +53,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -176,13 +183,13 @@ double rel(const float* a, const float* b, size_t n) {
 
 size_t rows_differ(const float* a, const float* b, size_t n) {
     size_t d = 0;
-    for (size_t i = 0; i < n; ++i) d += std::memcmp(a + i, b + i, 4) != 0;
+    for (size_t i = 0; i < n; ++i) d += std::memcmp(a + i, b + i, sizeof(float)) != 0;
     return d;
 }
 
 unsigned core_type() {   // CPUID 1Ah of the calling thread: 40h performance core, 20h E-core, 0 not reported
     unsigned r[4] = {0, 0, 0, 0};
-#if defined(_MSC_VER)
+#if defined(_WIN32)
     int x[4];
     __cpuid(x, 0);
     if ((unsigned) x[0] < 0x1A) return 0;
@@ -201,11 +208,14 @@ bool pin_to(int cpu_index) {
 #if defined(_WIN32)
     if (cpu_index < 0 || cpu_index >= 64) return false;
     return SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR) 1 << cpu_index) != 0;
-#else
+#elif defined(__linux__)
     cpu_set_t s;
     CPU_ZERO(&s);
     CPU_SET(cpu_index, &s);
     return sched_setaffinity(0, sizeof s, &s) == 0;
+#else
+    (void) cpu_index;
+    return false;
 #endif
 }
 
@@ -289,6 +299,97 @@ int check_gate_up(int type) {
         std::printf("  %-8s %-12s 1..8 tokens: %zu gate / gate+up rows differ from the %s one-token rows\n",
                     type_name(type), variant_name(v).c_str(), differ, variant_name(0).c_str());
         if (differ) ++failures;
+    }
+    return failures;
+}
+
+int check_iq4_xs_tiles() {
+    constexpr int type = GGML_TYPE_IQ4_XS;
+    constexpr int nt_max = 64, rows = 23, nb = (int) kH / QK_K;
+    constexpr size_t row_bytes = nb * sizeof(block_iq4_xs), up_off = rows * row_bytes;
+    std::vector<uint8_t> blob(2 * up_off);
+    uint64_t seed = 0x1a4a2000ull;
+    fill_blocks(blob.data(), blob.size(), type, seed);
+
+    std::vector<block_q8_K> blocks(nt_max * nb);
+    const void* act[nt_max];
+    for (int t = 0; t < nt_max; ++t) {
+        act[t] = &blocks[t * nb];
+        for (int i = 0; i < nb; ++i) {
+            auto& a = blocks[t * nb + i];
+            a.d = (float) ((int) (mix(seed) >> 48) - 32768) * 3e-7f;
+            // Include blocks all at one extreme, alternating extremes, and mixed int8 values.
+            const int pattern = (t + i) % 4;
+            for (int j = 0; j < QK_K; ++j) {
+                a.qs[j] = pattern == 3 ? (int) (mix(seed) >> 56) - 128
+                                       : (pattern == 0 || (pattern == 2 && j % 2 == 0) ? -128 : 127);
+                a.bsums[j / 16] += a.qs[j];
+            }
+        }
+    }
+
+#if !defined(STRATA_TEST_GGML_WITHOUT_AVX2)
+    const auto ggml_dot = traits_cpu(type)->vec_dot;
+#endif
+#if defined(STRATA_OWN_CPU_QUANT)
+    namespace quant = strata::quant;
+    const auto* dot = quant::dot_kernel(quant::Type::IQ4_XS, quant::Arith::Avx2, quant::Isa::Avx2);
+    if (!dot) {
+        std::printf("  IQ4_XS: missing Strata's AVX2 singleton dot\n");
+        return 1;
+    }
+#endif
+
+    int failures = 0;
+    for (bool exact : {false, true}) {
+        const auto dot_rows = exact ? cpu::iq256x_rows : cpu::iq256_rows;
+        const auto gu_rows = exact ? cpu::iq256x_gu_rows : cpu::iq256_gu_rows;
+        std::vector<float> ref_g(nt_max * rows), ref_ff(nt_max * rows);
+        std::vector<float> g(nt_max * rows), ff(nt_max * rows);
+        float* gp[nt_max];
+        float* fp[nt_max];
+        size_t oracle_diffs = 0;
+        for (int t = 0; t < nt_max; ++t) {
+            gp[t] = &g[t * rows];
+            fp[t] = &ff[t * rows];
+            float* rg = &ref_g[t * rows];
+            float* rf = &ref_ff[t * rows];
+            dot_rows(type, blob.data(), row_bytes, (int) kH, act + t, 1, &rg, 0, rows);
+            gu_rows(type, blob.data(), row_bytes, up_off, (int) kH, act + t, 1, &rf, 0, rows);
+#if defined(STRATA_OWN_CPU_QUANT) || !defined(STRATA_TEST_GGML_WITHOUT_AVX2)
+            if (!exact) continue;
+            for (int r = 0; r < rows; ++r) {
+                const uint8_t* row = blob.data() + r * row_bytes;
+#if defined(STRATA_OWN_CPU_QUANT)
+                float sg = 0.f, su = 0.f;
+                dot->fn((int) kH, &sg, row, act[t]);
+                dot->fn((int) kH, &su, row + up_off, act[t]);
+                const float sf = (sg / (1.f + std::exp(-sg))) * su;
+                oracle_diffs += rows_differ(rg + r, &sg, 1) + rows_differ(rf + r, &sf, 1);
+#endif
+#if !defined(STRATA_TEST_GGML_WITHOUT_AVX2)
+                float gg = 0.f, gu = 0.f;
+                ggml_dot((int) kH, &gg, 0, row, 0, act[t], 0, 1);
+                ggml_dot((int) kH, &gu, 0, row + up_off, 0, act[t], 0, 1);
+                const float gf = (gg / (1.f + std::exp(-gg))) * gu;
+                oracle_diffs += rows_differ(rg + r, &gg, 1) + rows_differ(rf + r, &gf, 1);
+#endif
+            }
+#endif
+        }
+        size_t tile_diffs = 0;
+        for (int nt : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17, 31, 32, 63, 64}) {
+            std::fill_n(g.data(), nt * rows, std::numeric_limits<float>::quiet_NaN());
+            std::fill_n(ff.data(), nt * rows, std::numeric_limits<float>::quiet_NaN());
+            dot_rows(type, blob.data(), row_bytes, (int) kH, act, nt, gp, 0, rows);
+            gu_rows(type, blob.data(), row_bytes, up_off, (int) kH, act, nt, fp, 0, rows);
+            const size_t differ = rows_differ(g.data(), ref_g.data(), nt * rows) + rows_differ(ff.data(), ref_ff.data(), nt * rows);
+            if (differ) std::printf("  IQ4_XS EX=%d nt=%d: %zu row outputs differ bitwise\n", exact, nt, differ);
+            tile_diffs += differ;
+        }
+        std::printf("  IQ4_XS EX=%d tiles through 64 tokens with -128/127: %zu singleton mismatches, %zu oracle mismatches\n",
+                    exact, tile_diffs, oracle_diffs);
+        failures += tile_diffs != 0 || oracle_diffs != 0;
     }
     return failures;
 }
@@ -575,6 +676,7 @@ int main(int argc, char** argv) {
     if (do_bench) return bench(pairs, nts, mb, reps, dispatch_only);
     int failures = 0;
     for (int type : {16, 17, 22, 18, 21, 23}) failures += check_gate_up(type);
+    failures += check_iq4_xs_tiles();
     for (int type : {20, 42}) failures += check_down(type);
 #if !defined(STRATA_IQ_PARITY_DISPATCH_ONLY)
     for (int type : {16, 17, 22, 18, 21, 23}) failures += check_engine_width(type);

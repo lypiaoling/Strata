@@ -339,6 +339,10 @@ template <> struct Fmt32<122> {
 // IQ4_XS uses paired 32-value groups instead of Fmt32's single-group decode.
 namespace iq4 = strata::quant::avx2::iq4;
 
+constexpr int kIq4Tile = 16;
+struct Iq4Dec { __m256i w_lo, abs_lo, w_hi, abs_hi, scale; };
+static_assert(sizeof(Iq4Dec[4]) == 640);
+
 // ---- the row kernels, twice: the AVX2 forms and the AVX-VNNI ones (iq_avx2_rows.inl)
 namespace plain {
 #define STRATA_ROWS_VNNI 0
