@@ -9574,9 +9574,14 @@ class Service:
         if preset_name is not None:
             return self.lora_presets[preset_name]
         if "+" in asked_model and sampling.get("lora") is None:
+            base_model, suffix = asked_model.split("+", 1)
+            base_model = base_model.strip()
+            # The prefix has no '+', so check_model cannot re-enter suffix resolution.
+            if not base_model or self.check_model({"model": base_model}) is not None:
+                return None
             loaded_raw = str((getattr(self.engine, "info", None) or {}).get("lora") or "")
             loaded_names = {x.strip() for x in loaded_raw.split(",") if x.strip() and x.strip() != "0"}
-            segs = asked_model.split("+")[1:]
+            segs = suffix.split("+")
             if segs and all((s.split(":", 1)[0] in loaded_names or s in ("none", "off", "0")) for s in segs):
                 return {"lora": ",".join(segs)}
         return None

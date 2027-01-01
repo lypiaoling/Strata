@@ -201,6 +201,31 @@ class TestLoraPresetRouting(unittest.TestCase):
             self.assertEqual(svc._resolve_lora_preset(req), svc.lora_presets[name.upper()])
             self.assertEqual(svc.model_for(req), name.upper())
 
+    def test_lora_suffix_checks_the_base_model(self):
+        engine = SimpleNamespace(info={"lora": "xiaoju-trader-v32"})
+        svc = server.Service(engine, server.ByteTokenizer(), None, model_name="model")
+        svc.set_aliases(["alias"])
+        svc.any_model = False
+        svc.strict_model = True
+
+        for model in ("wrong-model+off", "wrong-model+xiaoju-trader-v32", "+off"):
+            with self.subTest(model=model):
+                error = svc.check_model({"model": model})
+                self.assertIsNotNone(error)
+                self.assertEqual(error["code"], "model_not_found")
+
+        for model, lora in (("model+off", "off"), ("model +off", "off"),
+                            ("alias+xiaoju-trader-v32", "xiaoju-trader-v32")):
+            with self.subTest(model=model):
+                req = {"model": model}
+                self.assertIsNone(svc.check_model(req))
+                self.assertEqual(svc._resolve_lora_preset(req), {"lora": lora})
+
+        svc.strict_model = False
+        req = {"model": "wrong-model+off"}
+        self.assertIsNone(svc.check_model(req))
+        self.assertEqual(svc._resolve_lora_preset(req), {"lora": "off"})
+
 
 class TestA21A22A23(unittest.TestCase):
     def test_a21_unsloth_post_dec7_blk40_detection(self):
