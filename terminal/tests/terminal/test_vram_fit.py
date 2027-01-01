@@ -275,6 +275,31 @@ class FitStart(unittest.TestCase):
         self.assertNotIn("--max-context", args)
 
 
+class Qwen4Rtx3070Fit(unittest.TestCase):
+    MODEL = "Qwen4-35B-A3B"
+    # Model a tight 8 GiB WDDM budget where auto-fit would otherwise choose 8192 resident cells.
+    ARGS = ["--kv", "k8v4", "--max-context", "65536", "--prefill", "2500", "--vram-reserve-mib", "1400",
+            "--draft", "dflash2", "--draft-fallback", "none", "--expert-cache", "2330"]
+
+    def test_qwen4_uses_ten_qsa_layers_and_the_qwen4_fixed_state(self):
+        expected = 63 + 65536 * (10 * 816 * 1.054 + 1280) / 2 ** 20
+        self.assertAlmostEqual(V.session_mib(65536, "k8v4", model=self.MODEL), expected)
+        slack = 8192 - 250 - (4400 + V.DRAFTER_DELTA_MIB["dflash2"]) - expected - 110 - 1400 - (170 + 0.66 * 2500)
+        self.assertAlmostEqual(V.slack_mib(self.MODEL, 8, 65536, "k8v4", 1400, "2500", "cuda", drafter="dflash2"), slack)
+
+    def test_kv_grow_and_explicit_zero_stay_fixed(self):
+        cfg = {"model_name": self.MODEL}
+        auto, _, _ = V.fit_start(cfg, self.ARGS, 8192, "cuda")
+        self.assertEqual(auto, self.ARGS + ["--kv-resident", "8192"])
+        for overrides, flags in (({"kv_resident": 0}, []), ({}, ["--kv-resident", "0"]),
+                                 ({}, ["--kv-grow"]), ({"kv_resident": 0}, ["--kv-resident", "0", "--kv-grow"])):
+            with self.subTest(overrides=overrides, flags=flags):
+                args = self.ARGS + flags
+                fitted, parallel, _ = V.fit_start({**cfg, **overrides}, args, 8192, "cuda")
+                self.assertEqual(fitted, args)
+                self.assertIsNone(parallel)
+
+
 class CudaSpill(unittest.TestCase):
     """The CUDA engine, measured on the RTX PRO 5000 held to 7942 / 8966 / 9990 / 12000 MiB by a memory hog (DF2-MEM, RESULTS-DF2MEM.md): an 8 GB NVIDIA card does not start
     the default 128K with the KV window setup writes (32768), and starts with the engine's minimum window (20480).  The knob is the window; the context and the requests stay."""

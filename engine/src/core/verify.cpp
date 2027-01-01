@@ -10296,7 +10296,7 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
         return false;
     }
     cudaGraphExec_t& e = ar_off_ ? exec_nr_[bank][victim] : exec_[bank][victim];
-    cudaGraphExecDestroy(e);
+    destroy_graph_exec(e);
     e = nullptr;
     (ar_off_ ? launched_nr_ : launched_)[bank][victim] = false;   // the next graph of that size is a cold first launch again
     bp_state_.clear_solo_entry(ar_off_, bank, victim);
@@ -10427,22 +10427,43 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
     capture_oom_ = false;
     graphs_made_counter().fetch_add(1, std::memory_order_relaxed);
 #if defined(STRATA_Q4_LITE) && defined(_WIN32) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
-    // #8817: On Windows WDDM CUDA, instantiating a new verify graph when < 192 MiB VRAM remains can push WDDM
+    // #8817: On Windows WDDM CUDA, instantiating a new verify graph with little VRAM can push WDDM
     // into page-out / nvlddmkm Event 153 TDR. Proactively evict older LRU graphs to keep safe WDDM headroom.
-    {
+    constexpr size_t kMiB = 1ull << 20;
+    static const size_t floor = [] {
+        const char* e = std::getenv("STRATA_WDDM_GRAPH_FLOOR_MIB");
+        if (!e || !e[0]) return 192 * kMiB;
+        char* end = nullptr;
+        const long mib = std::strtol(e, &end, 10);
+        return *end == '\0' ? (size_t) std::clamp(mib, 0L, 1024L) * kMiB : 192 * kMiB;
+    }();
+    if (floor > 0) {
         size_t fb_inst = 0, tb_inst = 0;
-        constexpr size_t kWddmGraphFloor = 192ULL << 20;
-        if (cudaMemGetInfo(&fb_inst, &tb_inst) == cudaSuccess && fb_inst < kWddmGraphFloor) {
+        if (cudaMemGetInfo(&fb_inst, &tb_inst) == cudaSuccess) {
+            auto only_small_windows = [&] {
+                if (!exec_bm_.empty() || !single_slot_bm_.empty() || !single_slot_commit_bm_.empty()) return false;
+                const auto& banks = ar_off_ ? exec_nr_ : exec_;
+                const int top = std::min<int>(max_t_, strata::kernels::kWindowMaxT);
+                for (int t = 7; t <= top; ++t) {
+                    if (banks[sel_long_][t] || (split_topk_at_ && !sel_long_ && banks[1][t])) return false;
+                }
+                return true;
+            };
             bool ev = true;
-            while (ev && fb_inst < kWddmGraphFloor) {
+            while (ev && fb_inst < floor) {
+                if (fb_inst >= 96 * kMiB && only_small_windows()) break;
+                const size_t prev_fb = fb_inst;
                 if (!evict_batch_graph(key, ev, err, keep_single)) return false;
                 if (!ev && keep_t > 0) {
                     if (!evict_window_graph(keep_t, ev, err)) return false;
                 }
-                if (ev && cudaMemGetInfo(&fb_inst, &tb_inst) != cudaSuccess) {
+                if (!ev) break;
+                if (cudaMemGetInfo(&fb_inst, &tb_inst) != cudaSuccess) {
                     (void) cudaGetLastError();
                     break;
                 }
+                // WDDM may defer releasing memory. Keep the remaining graphs if this eviction made no progress.
+                if (fb_inst <= prev_fb || fb_inst - prev_fb <= kMiB) break;
             }
         } else {
             (void) cudaGetLastError();

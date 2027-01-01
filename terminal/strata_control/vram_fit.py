@@ -124,9 +124,11 @@ def known_model(model: str) -> bool:
     return any(k in low for k in BASE_MIB)
 
 
-def session_mib(ctx: int, kv: str = "int8", kv_resident: int = 0) -> float:
-    """A session's VRAM.  With KV streaming (kv_resident N, below the context) the KV pool holds max(N, 20480) cells; what scales with the whole
+def session_mib(ctx: int, kv: str = "int8", kv_resident: int = 0, *, model: str = "") -> float:
+    """A session's VRAM.  With KV streaming (kv_resident N, below the context) the KV pool holds at least KV_RESIDENT_MIN cells; what scales with the whole
     context beyond that (the rope table, the indexer rows) stays."""
+    if "qwen4" in str(model or "").lower().replace("_", "-"):
+        return _qwen4_slot_mib(ctx, kv, kv_resident)[0]
     if kv_resident and 0 < kv_resident < ctx:
         cells = max(int(kv_resident), KV_RESIDENT_MIN)
         if cells < ctx:
@@ -158,10 +160,10 @@ def slack_mib(model: str, vram_gb: float, ctx: int, kv: str = "int8", reserve_mi
     prompt = PROMPT_BASE_MIB + PROMPT_PER_TOKEN_MIB * chunk_of(prefill)
     base = base_mib(model)
     extra = 0.0
-    main = session_mib(ctx, kv, 0)
+    main = session_mib(ctx, kv, model=model)
     if measured(model, slots, vendor, drafter):
         base = slotted_base_mib(model, vendor, drafter)
-        main = session_mib(ctx, kv, kv_resident)
+        main = session_mib(ctx, kv, kv_resident, model=model)
         if slots >= 2:
             extra = min(int(slots), SLOTS_MAX) * main
     return vram_gb * 1024 - gap - base - main - extra - HEAD_MIB - max(int(reserve_mib), 0) - prompt
@@ -393,10 +395,13 @@ def fit_start(cfg: dict, args: list, vram_mib: float | None, backend: str | None
         b = flag("--batch") or flag("--slots") or "0"
         n = int(b) if str(b).isdigit() and int(b) >= 2 else 0
     pf = flag("--prefill") or "auto"
+    kv_fixed = ("--kv-resident" in user or cfg.get("kv_resident") == 0
+                or (res_s is not None and str(res_s).isdigit() and kv_resident == 0)
+                or ("--kv-grow" in args and "--expert-cache" in args))
     fr = plan(model, float(vram_mib) / 1024.0, ctx, flag("--kv") or "int8", reserve, pf, vendor, title=str(cfg.get("model_name") or "This model"),
               ctx_fixed=True, reserve_fixed=(vendor in SINGLE_MEASURED_VENDORS) or ("--vram-reserve-mib" in user),
               prefill_fixed=not str(pf).startswith("auto"), slots=n, kv_resident=kv_resident, drafter=drafter_of(args),
-              kv_fixed="--kv-resident" in user)
+              kv_fixed=kv_fixed)
     note = " ".join(x for x in (mtp_note, fr.line) if x)
     if not fr.changed:
         return args, None, note
