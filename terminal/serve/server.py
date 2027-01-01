@@ -2463,7 +2463,11 @@ class StrataEngine:
 
     @staticmethod
     def lora_key(sampling: dict) -> str:
-        spec = StrataEngine.format_lora_spec(sampling.get("lora"))
+        value = sampling.get("lora")
+        # Lists of adapter objects belong to the output-head LoRA protocol.
+        if isinstance(value, list) and value and all(isinstance(item, dict) for item in value):
+            return ""
+        spec = StrataEngine.format_lora_spec(value)
         if not spec:
             return ""
         if any(c.isspace() for c in spec):
