@@ -1,4 +1,4 @@
-name: Build Strata v7 Windows sm_86 (v0.2.48 q4_lite W32 + PEFT Multi-LoRA)
+name: Build Strata v7.1 Windows sm_86 (v0.2.48 q4_lite W32 + PEFT Multi-LoRA)
 
 on:
   workflow_dispatch:
@@ -36,10 +36,38 @@ jobs:
           ninja --version
           nvcc --version
 
+      - name: Build and run CPU regressions
+        shell: pwsh
+        run: |
+          cmake -G Ninja -S engine -B build-cpu `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DSTRATA_ENABLE_CUDA=OFF `
+            -DSTRATA_BUILD_TESTS=ON `
+            -DSTRATA_NATIVE_EXPERTS=ON `
+            -DSTRATA_GEOMETRY=q4_lite `
+            -DSTRATA_WINDOW_MAX_T=32
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-cpu --target iq_avx2_parity speculative_controller_test rtx30_switch_test -j 3
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $testOutput = ctest --test-dir build-cpu --no-tests=error --verbose `
+            -R '^(iq_avx2_parity|speculative_controller_test|rtx30_switch_test)$'
+          $testExit = $LASTEXITCODE
+          $testOutput | Write-Host
+          if ($testExit -ne 0) { exit $testExit }
+          if ($testOutput -match 'no AVX2 here') { throw 'iq_avx2_parity requires an AVX2 runner' }
+
+      - name: Set up Python for VRAM fit tests
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run VRAM fit regressions
+        run: python -m unittest discover -s terminal/tests/terminal -p test_vram_fit.py
+
       - name: Configure Strata (v0.2.48 q4_lite W32, sm_86 only)
         shell: pwsh
         run: |
-          $cuda = $env:CUDA_PATH -replace '\\', '/'
+          $cuda = $env:CUDA_PATH.Replace([char]92, [char]47)
           Write-Host "Using CUDA_PATH=$cuda"
           cmake -G Ninja -S engine -B build `
             -DCMAKE_BUILD_TYPE=Release `
@@ -94,6 +122,6 @@ jobs:
       - name: Upload Windows sm_86 W32 artifact
         uses: actions/upload-artifact@v4
         with:
-          name: strata-v7-0.2.48-win-sm86-w32-lora
+          name: strata-v7.1-0.2.48-win-sm86-w32-lora
           path: dist/
           retention-days: 7
