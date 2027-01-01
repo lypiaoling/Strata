@@ -170,7 +170,7 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             }
 #endif
             if (main_vram_bytes >= kVheadMinVramBytes) t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
-#ifdef STRATA_Q4_LITE
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_DISABLE_DF2_TREE16_CAL)
             // #12062 (B4): calibrated DFlash2 Tree-16 (+20.6% on RTX 3090 sm_86, lossless parity).
             // Scoped to >= 20 GiB Ampere/Ada (sm_120 Blackwell stays on native BW_DEEP_SPEC linear DFlash2).
             if (main_vram_bytes >= (20ull << 30)) t.push_back({"STRATA_DF2_TREE16_CAL", "1"});
@@ -235,8 +235,10 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
 #endif
         if (main_vram_bytes >= kVheadMinVramBytes) t.push_back({"STRATA_VHEAD_BITPLANE", "1"});
 #ifdef STRATA_Q4_LITE
+#ifndef STRATA_DISABLE_DF2_TREE16_CAL
         // #12062 (B4): calibrated DFlash2 Tree-16 (+17.3% on RTX 4090 sm_89, lossless parity).
         if (main_vram_bytes >= (20ull << 30)) t.push_back({"STRATA_DF2_TREE16_CAL", "1"});
+#endif
         // v0.2.48 Ada (sm_89) 0-ULP speed wave (RTX 4090 ABBA, 100% bit-exact):
         t.push_back({"STRATA_DF2_SM89_GEMM", "1"});
         if (main_sm_count >= 114) t.push_back({"STRATA_AD102_B6_EXTRA", "1"});

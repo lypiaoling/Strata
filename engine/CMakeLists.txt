@@ -160,6 +160,11 @@ if(STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA)
   add_compile_definitions(STRATA_VERIFY_MAX_T=${_strata_window_max_t})
   message(STATUS "Strata: verify / batch windows hold up to ${_strata_window_max_t} rows")
 endif()
+# Keep the calibrated DFlash-2 Tree-16 selector from #12062 off by default, as in v6.4-final.
+option(STRATA_ENABLE_DF2_TREE16_CAL "Allow the calibrated DFlash-2 Tree-16 selector from #12062" OFF)
+if(NOT STRATA_ENABLE_DF2_TREE16_CAL)
+  add_compile_definitions(STRATA_DISABLE_DF2_TREE16_CAL=1)
+endif()
 # Q6_K gate/up in the grouped expert kernels (Unsloth's UD-Q6_K_XL, and layer 2 of UD-Q5_K_XL; docs/QUANTS.md).  On by
 # default since MODEL-UPDATE Phase 1: one more instance per grouped kernel in iq_kernels.cu, +19 KB of sm_60 code,
 # measured to leave every expert-cache slot count as it was (P100, R9700).  -DSTRATA_Q6K_EXPERTS=OFF drops it.

@@ -5818,8 +5818,9 @@ int main(int argc, char** argv) {
 #endif  // STRATA_GPU_METAL / STRATA_RTX30_CUDA
     const bool user_device_hits_env = (std::getenv("STRATA_VERIFY_DEVICE_HITS") != nullptr);
 #if defined(STRATA_Q4_LITE) && defined(STRATA_RTX30_CUDA)
-    // Capture whether STRATA_DF2_TREE16_CAL was explicitly set by the user BEFORE nv_defaults populates it,
-    // so auto DF2_TREE16_CAL can be gated off under --draft-conf > 0 or --spec < 8 while explicit =1 always works.
+    // Save the explicit setting before nv_defaults can populate it. Automatic selection
+    // also requires --draft-conf <= 0 and a requested spec length of at least 8.
+    // df2_tree16_cal_env_truthy() applies the build switch to both explicit and automatic settings.
     const bool user_df2_tree16_cal_env = (std::getenv("STRATA_DF2_TREE16_CAL") != nullptr);
     const auto df2_tree16_cal_allowed = [&]() -> bool {
         const int req_spec = (o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec);
@@ -6529,10 +6530,15 @@ int main(int argc, char** argv) {
             if (std::strcmp(tp_env, "1") == 0 || std::strcmp(tp_env, "0") == 0) o.tp_mode = "1";
             else if (std::strcmp(tp_env, "2") == 0) o.tp_mode = "2";
         }
+        // PEFT sidecars contain full projection matrices, while TP2 shards the model projections.
+        if (o.tp_mode == "2" && !o.lora_specs.empty()) {
+            std::fprintf(stderr, "strata generate: --tp 2 cannot be combined with --lora\n");
+            return 2;
+        }
         const char* st_env = ::strata::program::RuntimeConfig::value("STRATA_TP_STAGED");
         const bool tp2_env_staged = st_env != nullptr && st_env[0] != '\0' && st_env[0] != '0';
         const bool tp2_eligible =
-            o.tp_mode != "1" && o.batch <= 1 && !peer_on(o) &&
+            o.tp_mode != "1" && o.lora_specs.empty() && o.batch <= 1 && !peer_on(o) &&
             o.expert_cache_remote[0] == 0 && o.expert_cache_remote[1] == 0 && o.expert_cache_remote[2] == 0 &&
             o.pipeline_windows <= 0 && (o.layer_split.empty() || o.layer_split == "auto")
 #ifdef STRATA_WITH_LOOP

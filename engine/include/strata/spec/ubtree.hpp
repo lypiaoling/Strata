@@ -285,8 +285,13 @@ struct Df2Tree16CalParams {
 };
 
 inline bool df2_tree16_cal_env_truthy(const char* v) {
+#ifdef STRATA_DISABLE_DF2_TREE16_CAL
+    (void) v;
+    return false;
+#else
     return v != nullptr && v[0] != '\0' && v[0] != '0' &&
            v[0] != 'f' && v[0] != 'F' && v[0] != 'n' && v[0] != 'N';
+#endif
 }
 
 inline bool df2_tree16_cal_enabled() {

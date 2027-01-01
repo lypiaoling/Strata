@@ -1,10 +1,10 @@
-name: Build Strata Lossless Ultra v6 Windows sm_86 (v0.2.46 q4_lite W32 + PEFT Multi-LoRA)
+name: Build Strata v7 Windows sm_86 (v0.2.48 q4_lite W32 + PEFT Multi-LoRA)
 
 on:
   workflow_dispatch:
   push:
     branches:
-      - build-sm86-lossless-ultra-v6
+      - v7-0.2.48-sm86-w32-lora
 
 jobs:
   build-win-sm86:
@@ -36,7 +36,7 @@ jobs:
           ninja --version
           nvcc --version
 
-      - name: Configure Strata (v0.2.46 q4_lite W32, sm_86 only)
+      - name: Configure Strata (v0.2.48 q4_lite W32, sm_86 only)
         shell: pwsh
         run: |
           $cuda = $env:CUDA_PATH -replace '\\', '/'
@@ -49,6 +49,7 @@ jobs:
             -DSTRATA_PORTABLE=ON `
             -DSTRATA_GEOMETRY=q4_lite `
             -DSTRATA_WINDOW_MAX_T=32 `
+            -DSTRATA_ENABLE_DF2_TREE16_CAL=OFF `
             -DSTRATA_KEEP_SYMBOLS=OFF `
             "-DCMAKE_CUDA_ARCHITECTURES=86-real" `
             "-DCMAKE_CUDA_COMPILER=$cuda/bin/nvcc.exe" `
@@ -72,20 +73,27 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "--geometry failed with exit code $LASTEXITCODE" }
           & $exe.FullName --version
           if ($LASTEXITCODE -ne 0) { throw "--version failed with exit code $LASTEXITCODE" }
-          & $exe.FullName --build-info
+          $info = & $exe.FullName --build-info
           if ($LASTEXITCODE -ne 0) { throw "--build-info failed with exit code $LASTEXITCODE" }
-          & $exe.FullName --pack x --expert-cache 2330 --expert-profile y --draft dflash2 --lora a=C:\b:0.0 --help | Out-Null
+          $buildInfo = $info | ConvertFrom-Json -ErrorAction Stop
+          if ($buildInfo.version -ne '0.1.100' -or $buildInfo.geometry -ne 'q4_lite' -or
+              $buildInfo.backend -ne 'cuda' -or $buildInfo.window_max_t -ne 32) {
+            throw "Unexpected build info: $info"
+          }
+          Write-Host $info
+          & $exe.FullName --pack x --expert-cache 2330 --expert-profile y --draft dflash2 `
+            --lora 'a=C:\b:0.0' --lora 'b=C:\c:1.0' --help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "CLI parser smoke test failed with exit code $LASTEXITCODE" }
-          Write-Host "CLI parser smoke test (all 3 chains + --lora): PASS"
+          Write-Host "CLI parser smoke test (all 3 chains + repeatable --lora): PASS"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item $exe.FullName dist/strata.exe
           (Get-FileHash dist/strata.exe -Algorithm SHA256).Hash | Out-File -Encoding ascii dist/strata.exe.sha256
           dumpbin /dependents dist/strata.exe | Out-File -Encoding utf8 dist/dependents.txt
           Get-Content dist/dependents.txt
 
-      - name: Upload strata-lossless-ultra-v6-win-sm86-w32 Artifact
+      - name: Upload Windows sm_86 W32 artifact
         uses: actions/upload-artifact@v4
         with:
-          name: strata-lossless-ultra-v6-win-sm86-w32
+          name: strata-v7-0.2.48-win-sm86-w32-lora
           path: dist/
           retention-days: 7

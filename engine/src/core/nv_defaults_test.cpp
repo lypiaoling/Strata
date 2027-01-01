@@ -256,13 +256,14 @@ int main() {
         CHECK(t12.size() == ada_base + 1 + q4n && find(t12, "STRATA_ADAPT_FETCH") && *find(t12, "STRATA_ADAPT_FETCH") == "2");
         CHECK(!find(t12, "STRATA_VERIFY_DEVICE_HITS") && !find(t12, "STRATA_VHEAD_BITPLANE"));
         const auto t24 = nv_default_env(8, 9, false, 24ull << 30);
-#ifdef STRATA_Q4_LITE
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_DISABLE_DF2_TREE16_CAL)
         CHECK(t24.size() == ada_base + 3 + q4n && find(t24, "STRATA_VERIFY_DEVICE_HITS") && find(t24, "STRATA_VHEAD_BITPLANE") &&
               find(t24, "STRATA_DF2_TREE16_CAL") && *find(t24, "STRATA_DF2_TREE16_CAL") == "1");
-        CHECK(!find(t12, "STRATA_DF2_TREE16_CAL"));
 #else
         CHECK(t24.size() == ada_base + 2 + q4n && find(t24, "STRATA_VERIFY_DEVICE_HITS") && find(t24, "STRATA_VHEAD_BITPLANE"));
+        CHECK(!find(t24, "STRATA_DF2_TREE16_CAL"));
 #endif
+        CHECK(!find(t12, "STRATA_DF2_TREE16_CAL"));
         CHECK(!find(t24, "STRATA_ADAPT_FETCH"));
         CHECK(nv_default_env(8, 9, true).empty());
         put("STRATA_SM89_PERF", "0");
@@ -448,11 +449,13 @@ int main() {
         CHECK(!find(a16, "STRATA_VERIFY_DEVICE_HITS") && !find(a16, "STRATA_ADAPT_FETCH"));
         CHECK(find(a24, "STRATA_VERIFY_DEVICE_HITS") && *find(a24, "STRATA_VERIFY_DEVICE_HITS") == "1");
         CHECK(find(a24, "STRATA_VHEAD_BITPLANE") && *find(a24, "STRATA_VHEAD_BITPLANE") == "1");
-#ifdef STRATA_Q4_LITE
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_DISABLE_DF2_TREE16_CAL)
         CHECK(find(a24, "STRATA_DF2_TREE16_CAL") && *find(a24, "STRATA_DF2_TREE16_CAL") == "1");
+#else
+        CHECK(!find(a24, "STRATA_DF2_TREE16_CAL"));
+#endif
         CHECK(!find(a16, "STRATA_DF2_TREE16_CAL"));
         CHECK(!find(nv_default_env(12, 0, false, 32ull << 30), "STRATA_DF2_TREE16_CAL"));
-#endif
     }
     // round 0212: STRATA_MMQ_KQ=1 is a default for compute capability 8.0+ (owner yes 11-03), with its own off switches
     unset("STRATA_NV_KQ_DEFAULT");
