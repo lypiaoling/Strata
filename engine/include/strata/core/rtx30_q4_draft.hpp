@@ -37,6 +37,7 @@ struct Rtx30SpecSelector {
     double ms[kCtxBuckets][kMaxN + 1] = {};
     int    obs[kCtxBuckets][kMaxN + 1] = {};
     int    cur_b_ = 0;
+    double warm_ms_[kMaxN + 1] = {};
 
     bool   is_df2_ = true;
     bool   spilling_hint_ = false;
@@ -124,6 +125,7 @@ struct Rtx30SpecSelector {
         miss_cost_per_row_ms_ = 0.0;
         cur_b_ = 0;
         last_T_ = 0;
+        std::fill_n(warm_ms_, kMaxN + 1, 0.0);
         for (int b = 0; b < kCtxBuckets; ++b) {
             for (int t = 0; t <= kMaxN; ++t) {
                 ms[b][t] = prior_of(t, b);
@@ -131,6 +133,11 @@ struct Rtx30SpecSelector {
             }
         }
         reset_calibration(true);
+    }
+
+    // Warm-up runs at the shortest context. Use it until this bucket learns the width.
+    void seed_cost(int t, double ms) {
+        if (t >= 1 && t <= kMaxN && std::isfinite(ms) && ms > 0.0) warm_ms_[t] = ms;
     }
 
     /// Call once at the start of each request to select context bucket and soften calibration without forgetting learned ms[b][T].
@@ -210,7 +217,10 @@ struct Rtx30SpecSelector {
         // Reject single-round graph-capture / OS stall spikes so they never poison ms[b][T]
         const double max_jump = (spill_weight() > 0.25) ? 25.0 : 12.0;
         if (obs[b][T] >= 1 && round_ms > 1.60 * ms[b][T]) return;
-        if (obs[b][T] == 0 && T >= 2 && round_ms > ms[b][T - 1] + max_jump) return;
+        if (obs[b][T] == 0 && T >= 2) {
+            const double spike_limit = std::max(est_ms(T - 1) + max_jump, warm_ms_[T] > 0.0 ? 1.60 * est_ms(T) : 0.0);
+            if (round_ms > spike_limit) return;
+        }
 
         const double alpha = (obs[b][T] < 4) ? 0.35 : 0.12;
         ms[b][T] = (obs[b][T] == 0) ? round_ms : ((1.0 - alpha) * ms[b][T] + alpha * round_ms);
@@ -231,8 +241,10 @@ struct Rtx30SpecSelector {
 
     double est_ms(int T) const {
         const int b = cur_b_;
-        if (T < 1) return ms[b][1];
-        if (T > kMaxN) return ms[b][kMaxN] + (1.05 + 2.4 * spill_weight()) * (double) (T - kMaxN);
+        if (T < 1) T = 1;
+        if (T > kMaxN) return est_ms(kMaxN) + (1.05 + 2.4 * spill_weight()) * (double) (T - kMaxN);
+        if (obs[b][T] == 0 && warm_ms_[T] > 0.0)
+            return warm_ms_[T] + (prior_of(T, b) - prior_of(T, 0));
         return ms[b][T];
     }
 

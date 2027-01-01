@@ -126,6 +126,26 @@ int main() {
         CHECK(t_tree >= 4 && t_tree <= 6);
     }
 
+    {
+        sc::Rtx30SpecSelector warm(false);
+        warm.seed_cost(1, 10.0);
+        warm.seed_cost(2, 30.0);
+        warm.seed_cost(3, 0.0);   // an unavailable width keeps its prior
+        warm.begin_request(128, true, false);
+        const float confident[] = {1.0f};
+        CHECK(warm.est_ms(1) == 10.0 && warm.est_ms(2) == 30.0);
+        CHECK(warm.est_ms(3) == warm.prior_of(3));
+        CHECK(warm.choose_linear_T(confident, 2) == 1);
+        warm.observe(1, 9.0);
+        CHECK(warm.est_ms(1) == 9.0 && warm.est_ms(2) == 30.0);
+        warm.observe(2, 11.0);
+        warm.begin_request(128, true, false);
+        warm.seed_cost(2, 30.0);
+        CHECK(warm.est_ms(2) == 11.0);
+        warm.set_context(4096);
+        CHECK(warm.est_ms(2) > 30.0 && warm.est_ms(2) < 31.0);
+    }
+
     if (fails == 0) std::printf("rtx30_switch_test: all checks passed\n");
     return fails == 0 ? 0 : 1;
 }

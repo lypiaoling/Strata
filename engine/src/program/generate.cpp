@@ -21494,6 +21494,8 @@ int main(int argc, char** argv) {
                 }
             }
         } df2_serve_overlap_cleanup{df2_serve_overlap_ctx, ver, df2};
+#elif defined(STRATA_Q4_LITE)
+        constexpr bool df2_serve_overlap_ctx = false;
 #endif
         // the taps of the window just run (rows 0..rows-1), where the drafter reads them: the verifier's own buffer on one card; on a layer split every
         // stage's share landed on the drafter's card (Verifier::gather_taps; the drafter's stream waits on the copies)
@@ -26163,6 +26165,7 @@ int main(int argc, char** argv) {
         // changes nothing a request can see: the windows write K/V cells 0..T-1 and the recurrent state of the session, and session_zero() below zeroes the session exactly as a request
         // that reuses nothing does (the engine's state after session_init); no checkpoint, conversation entry, RNG draw, policy sample or statistic is touched (the policy's observe_*
         // calls live in the decode loop); the expert cache may page in what the dummy token routes to (speed only).  STRATA_WINDOW_WARM=0: off (research switch).
+        std::vector<double> warm_ms((size_t) o.spec + 1, 0.0);
         {
             // #6171: not while STRATA_ROUTE_PRIOR is on (the dummy token's paged-in experts would bias the first request's routing); STRATA_WINDOW_WARM=1 forces it
             static const bool warm_off = [] {
@@ -26183,9 +26186,10 @@ int main(int argc, char** argv) {
                     drive.d.experts = 0;
                     drive.d.failed = false;
                     wok = ver.run(t, wtok.data(), 0, win_pool_fn, win_pool_user, wout.data(), werr) && !drive.d.failed;
+                    const double elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+                    if (wok) warm_ms[(size_t) t] = elapsed_ms;
                     char wb[48];
-                    std::snprintf(wb, sizeof wb, "%s%d:%.0f", wlist.empty() ? "" : " ", t,
-                                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                    std::snprintf(wb, sizeof wb, "%s%d:%.0f", wlist.empty() ? "" : " ", t, elapsed_ms);
                     wlist += wb;
                 }
                 std::fprintf(stderr, "strata serve: window warm-up: ms per width %s, total %.0f ms%s%s\n", wlist.c_str(),
@@ -38990,6 +38994,8 @@ int main(int argc, char** argv) {
             static const bool srv_spec_dinkelbach = spec_dinkelbach_from_env();
             [[maybe_unused]] static const bool srv_df2_nprefix4 = spec_df2_nprefix4_from_env();
             [[maybe_unused]] static const bool srv_mid_splice_on = spec_mid_splice_from_env();
+            using Df2Action = strata::spec::Df2AdaptiveSkip::Action;
+            Df2Action next_df2_action = Df2Action::Draft;
 #if defined(STRATA_HAVE_DFLASH2)
 #if defined(STRATA_GPU_METAL)
             const int df2_skip_min = strata::spec::df2_lookup_skip_min(8);
@@ -39120,6 +39126,25 @@ int main(int argc, char** argv) {
                                      strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_MTP_2BR", false);
             const bool srv_df2_2br = srv_ubtree_req && req_df2 && df2.tree16_mode() && !srv_mtp_2br && !srv_hybrid_mtp &&
                                      strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_DF2_2BR", false);
+#if defined(STRATA_Q4_LITE)
+            static const bool df2_adapt_skip = [] {
+                const char* e = ::strata::program::RuntimeConfig::value("STRATA_DF2_ADAPT_SKIP");
+                return e && e[0] == '1' && e[1] == '\0';
+            }();
+            static const double df2_adapt_min_acc = [] {
+                const char* e = ::strata::program::RuntimeConfig::value("STRATA_DF2_ADAPT_SKIP_MIN_ACC");
+                if (!e || !e[0]) return 0.25;
+                char* end = nullptr;
+                const double v = std::strtod(e, &end);
+                return *end == '\0' && std::isfinite(v) ? std::clamp(v, 0.0, 1.0) : 0.25;
+            }();
+            // Solo Qwen4 uses the paged tap buffer. Hybrid MTP needs its own ring updates, and
+            // speculative context overlap would launch DF2 work before the skip decision.
+            const bool df2_adapt_on = df2_adapt_skip && req_df2 && n_stages == 1 && !batch_direct_slot &&
+                !srv_hybrid_mtp && !srv_mtp_2br && !df2_serve_overlap_ctx && !gated_proposal && !req_mask && !dc_learning &&
+                req_sp.greedy && req_sp.temperature <= 0.0f;
+            strata::spec::Df2AdaptiveSkip df2_adapt(df2_adapt_on, df2_adapt_min_acc);
+#endif
             double srv_ub_ema_rate = 0.0;
             static thread_local strata::core::R9700LinearDinkelbach srv_dink;
 #ifdef STRATA_RTX30_CUDA
@@ -39135,6 +39160,7 @@ int main(int argc, char** argv) {
                    ::strata::program::RuntimeConfig::value("STRATA_RTX30_Q4_SPEC_EV")[0] == '1')));
             if (srv_rtx30_ev_on) {
                 srv_rtx30_ev.begin_request((int64_t) n_prompt, req_df2, !all_experts_resident && !strata::core::rtx30_q4_resident_card());
+                for (int t = 1; t <= o.spec; ++t) srv_rtx30_ev.seed_cost(t, warm_ms[(size_t) t]);
             }
 #endif  // STRATA_RTX30_CUDA
             static const bool r97_trace = [] { const char* e = ::strata::program::RuntimeConfig::value("STRATA_R9700_Q4_DRAFT_TRACE"); return e && e[0] == '1'; }();
@@ -39192,6 +39218,8 @@ int main(int argc, char** argv) {
                 c.draft_conf = o.draft_conf;
                 return c;
             }());
+            for (int t = 1; t <= o.spec; ++t)
+                srv_bw_spec.set_cost_override(t, warm_ms[(size_t) t], /*until_observed=*/true);
             int srv_bw_avail_k = 0, srv_bw_b1_n = 0, srv_bw_b2_n = 0, srv_bw_b3_n = 0;
             double srv_bw_draft_ms = 0.0;
             auto copy_tree8_to_16 = [](const strata::spec::TreePlan& t8, strata::spec::TreePlan16& t16) {
@@ -40015,8 +40043,25 @@ int main(int argc, char** argv) {
                                  srv_ubtree_req && srv_have_tree && !req_mask ? &srv_tree16 : nullptr);
                 return true;
             };
+            auto draft_next_df2 = [&](int a_, bool merged) -> bool {
+#if defined(STRATA_Q4_LITE)
+                // Decide before either immediate drafting or lookup deferral. A probe goes
+                // straight to drafting, even if lookup would have deferred the same taps.
+                if (df2_adapt_on && !merged && S_mtp >= 2 && p + a_ + 2 < o.max_context) {
+                    next_df2_action = df2_adapt.next();
+                    if (next_df2_action == Df2Action::Skip) {
+                        srv_have_tree = false;
+                        const float* tp = df2_win_taps(a_ + 1, err);
+                        return tp != nullptr && defer_solo_df2(tp, p, a_ + 1);
+                    }
+                    if (next_df2_action == Df2Action::Probe) return draft_df2(a_);
+                }
+#endif
+                next_df2_action = Df2Action::Draft;
+                return (!merged && defer_df2(a_)) || draft_df2(a_);
+            };
 #else
-            auto draft_df2 = [&](int) -> bool { return false; };
+            auto draft_next_df2 = [&](int, bool) -> bool { return false; };
             (void) sfx_cached_src;
 #endif
             if (df2_trace != nullptr) std::fprintf(df2_trace, "# request prompt %lld df2 %d spec %d\n", (long long) n, req_df2 ? 1 : 0, S_mtp);
@@ -40106,6 +40151,8 @@ int main(int argc, char** argv) {
 #endif
             while (!pl_ran && !cancelled && produced_n < cap_now()) {
                 int T = 1;
+                const bool df2_skip_round = next_df2_action == Df2Action::Skip;
+                const bool df2_probe_round = next_df2_action == Df2Action::Probe;
                 policy.set_context(p);
                 const bool merged = first_window && merge_T > 0;   // the prompt's last tokens and the first token
                 bool from_sfx = false;
@@ -40226,7 +40273,7 @@ int main(int argc, char** argv) {
                     }
                     T = proposal.T; from_sfx = proposal.from_sfx;
                     if (first_window && merge_T > 0) T = merge_T;   // STRATA_ADMIT_MERGE_FIRST: the prompt's last tokens ride in this window
-                } else {
+                } else if (!df2_skip_round) {
                     const bool req_draft_on = draft_on && !solo_mtp_oom_skip;
                     T = req_draft_on ? S_mtp : 1;   // no drafter: one token a round unless a lookup draft fires
                     {   // the window rule of this request's ACTIVE source (spec/window_rule.hpp), as in the CLI loop: the MTP chain's cost rule
@@ -40259,7 +40306,7 @@ int main(int argc, char** argv) {
                     if (first_window) T = merge_T > 0 ? merge_T : 1;
                     // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
                     // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
-                    if (spans && !first_window && req_draft_on && !srv_mtp_tree && !merged && !dfr_lookup) {
+                    if (spans && !df2_probe_round && !first_window && req_draft_on && !srv_mtp_tree && !merged && !dfr_lookup) {
                         // The lookup window may be narrower than the output budget, including after a VRAM retry.
                         span=serving_control.offer_span(std::min<int64_t>({S_look, cap_now() - produced_n, o.max_context - p}));
                         if(span.width) {
@@ -40267,7 +40314,7 @@ int main(int argc, char** argv) {
                             std::copy_n(span.ids.begin(),T-1,drafts.begin());
                         }
                     }
-                    if (!spans && o.suffix_draft > 0 && !first_window && !dfr_lookup && !sam_fast_skip_round) {
+                    if (!spans && !df2_probe_round && o.suffix_draft > 0 && !first_window && !dfr_lookup && !sam_fast_skip_round) {
                         const int k = sfx_propose_once(S_look - 1);
                         sfx_match = sfx_cached_match;
                         if (df2_trace != nullptr) {
@@ -40341,7 +40388,7 @@ int main(int argc, char** argv) {
                 if (df2_trace != nullptr) std::copy(drafts.begin(), drafts.begin() + (std::ptrdiff_t) std::min<size_t>(drafts.size(), 8), tr_d.begin());
                 // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
                 int chain_n = 0, cm = 0;
-                if (o.lookup_chain > 0 && !first_window && !from_sfx && T < S) {
+                if (o.lookup_chain > 0 && !df2_skip_round && !df2_probe_round && !first_window && !from_sfx && T < S) {
                     int csrc = -1;
                     const int nt = chain_tail(sfx, drafts.data(), T - 1, ctail);
                     chain_n = strata::spec::propose_from_sources(lookup_src, ctail.data(), nt, T - 1,
@@ -40369,10 +40416,10 @@ int main(int argc, char** argv) {
                 }
 #ifdef STRATA_RTX30_CUDA
                 // Online Empirical Dinkelbach / Expected-Value linear window optimizer (100% lossless)
-                if ((srv_dink_on || srv_rtx30_ev_on) && !(srv_df2_cal_tree && srv_have_tree) && draft_on && !first_window && !merged && !from_sfx && !gated_proposal && chain_n == 0 && !win_forced) {
+                if ((srv_dink_on || srv_rtx30_ev_on) && !df2_skip_round && !(srv_df2_cal_tree && srv_have_tree) && draft_on && !first_window && !merged && !from_sfx && !gated_proposal && chain_n == 0 && !win_forced) {
 #else  // not STRATA_RTX30_CUDA: the base text
                 // R9700 Online Empirical Dinkelbach linear/chained window optimizer (100% lossless)
-                if (srv_dink_on && draft_on && !first_window && !merged && !from_sfx && !gated_proposal && chain_n == 0 && !win_forced) {
+                if (srv_dink_on && !df2_skip_round && draft_on && !first_window && !merged && !from_sfx && !gated_proposal && chain_n == 0 && !win_forced) {
 #endif  // STRATA_RTX30_CUDA
                     const int room_lin = (int) std::min<int64_t>(std::min<int>(S_mtp, (int) drafts.size() + 1), o.max_context - p);
 #ifdef STRATA_RTX30_CUDA
@@ -40590,6 +40637,8 @@ int main(int argc, char** argv) {
                     }
                 }
 #endif
+                [[maybe_unused]] const int df2_selected_t = T;
+                if (df2_probe_round && T == 1) T = 2;   // Verify at least one actual draft to measure recovery.
                 int T_mtp = T;
                 T += chain_n;
                 if (batch_direct_slot && T > direct_decode_cap) {
@@ -41310,6 +41359,12 @@ int main(int argc, char** argv) {
                 const SpecWinProv srv_win_prov_snap = srv_bw_prov;
                 const int srv_win_sfx_src_snap = sfx_cached_src;
 #if defined(STRATA_HAVE_DFLASH2)
+#if defined(STRATA_Q4_LITE)
+                if (df2_adapt_on && !initial_round && !merged && !from_sfx && !span.width && chain_n == 0 &&
+                    !win_forced && srv_win_prov_snap.b1 > 0 && p + 1 < o.max_context) {
+                    df2_adapt.observe(df2_selected_t, T - 1, a, next_df2_action);
+                }
+#endif
                 if (req_df2) {
                     srv_bw_draft_ms = 0.0;
                     srv_bw_b1_n = 0;
@@ -41355,10 +41410,10 @@ int main(int argc, char** argv) {
                     return draft_mtp_only();
                 };
                 bool drafted = !draft_on || solo_mtp_oom_skip || eos || produced_n >= cap_now() ||
-                               (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : draft_or_follow());
+                               (req_df2 ? draft_next_df2(a, merged) : draft_or_follow());
 #else
                 bool drafted = !draft_on || solo_mtp_oom_skip || eos || produced_n >= cap_now() ||
-                               (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : draft_mtp_only());
+                               (req_df2 ? draft_next_df2(a, merged) : draft_mtp_only());
 #endif
 #ifdef STRATA_Q4_LITE
                 // F20 (#12170): on MTP cudaGraphInstantiate / draft allocation OOM (after MtpDrafter already
@@ -41524,6 +41579,13 @@ int main(int argc, char** argv) {
             // (a --batch admission is a GEN of one token whose hold may be that one token: the slot must not start then)
             if (hold_on && std::strcmp(finish, "length") == 0 && produced_n >= req_hold_n && (produced_n < max_new || admit_slot >= 0)) finish = "hold";
             if (!keep_sync()) { std::printf("ERR %s\n", err.c_str()); return 1; }
+#if defined(STRATA_HAVE_DFLASH2) && defined(STRATA_Q4_LITE)
+            // A stopped or dropped window can end the request before the next draft drains the staged taps.
+            if (next_df2_action == Df2Action::Skip && !flush_solo_df2(df2.deferred_hi())) {
+                std::printf("ERR %s\n", err.c_str());
+                return 1;
+            }
+#endif
             if (use_df2 && r97_tdump.active()) r97_tdump.end_request();
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
             dc_last_end = Clock::now();   // the busy run goes on when the next request starts within CostLearner::kIdleS of this

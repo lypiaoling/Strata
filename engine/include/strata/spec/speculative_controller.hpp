@@ -123,6 +123,44 @@ struct RoundOutcome {
     int b2_off = -1;
 };
 
+// Per-request DFlash2 backoff. Only real draft windows supply acceptance samples.
+class Df2AdaptiveSkip {
+public:
+    enum class Action { Draft, Skip, Probe };
+
+    Df2AdaptiveSkip(bool enabled, double min_acc = 0.25) noexcept
+        : enabled_(enabled), min_acc_(min_acc) {}
+
+    void observe(int selected_t, int offered, int accepted, Action action) noexcept {
+        if (!enabled_ || action == Action::Skip) return;
+        if (action == Action::Draft) {
+            solo_streak_ = selected_t == 1 ? (std::min)(solo_streak_ + 1, 3) : 0;
+        }
+        if (offered <= 0) return;
+        const double rate = static_cast<double>(std::clamp(accepted, 0, offered)) / offered;
+        if (action == Action::Probe || accept_ema_ < 0.0) accept_ema_ = rate;
+        else accept_ema_ = 0.8 * accept_ema_ + 0.2 * rate;
+        if (action == Action::Probe && rate >= min_acc_) solo_streak_ = 0;
+    }
+
+    Action next() noexcept {
+        if (!enabled_ || (solo_streak_ < 3 && (accept_ema_ < 0.0 || accept_ema_ >= min_acc_))) {
+            skip_rounds_ = 0;
+            return Action::Draft;
+        }
+        if (++skip_rounds_ < 5) return Action::Skip;
+        skip_rounds_ = 0;
+        return Action::Probe;
+    }
+
+private:
+    bool enabled_;
+    double min_acc_;
+    double accept_ema_ = -1.0;
+    int solo_streak_ = 0;
+    int skip_rounds_ = 0;
+};
+
 class SpeculativeController {
 public:
     static constexpr int kMaxTrackedT = 32;
@@ -152,6 +190,7 @@ public:
             pending_first_[static_cast<std::size_t>(t)] = 0.0;
             override_cw_[static_cast<std::size_t>(t)] = 0.0;
             has_override_[static_cast<std::size_t>(t)] = false;
+            warm_override_[static_cast<std::size_t>(t)] = false;
         }
         cw_[1] = base;
         any_seen_ = false;
@@ -182,15 +221,18 @@ public:
         return snapped;
     }
 
-    void set_cost_override(int t, double ms) noexcept {
+    // A warm-up override is replaced by the first accepted live timing for its width.
+    void set_cost_override(int t, double ms, bool until_observed = false) noexcept {
         if (t < 1 || t > kMaxTrackedT || !std::isfinite(ms) || ms <= 0.0) return;
         const std::size_t idx = static_cast<std::size_t>(t);
         override_cw_[idx] = ms;
         has_override_[idx] = true;
+        warm_override_[idx] = until_observed;
     }
 
     void clear_cost_overrides() noexcept {
         has_override_.fill(false);
+        warm_override_.fill(false);
     }
 
     double cost_of(int t) const noexcept {
@@ -662,6 +704,11 @@ public:
                 }
             }
 
+            if (warm_override_[idx] && seen_[idx]) {
+                has_override_[idx] = false;
+                warm_override_[idx] = false;
+            }
+
             // Update global renewal rate R* (tok/ms) from non-capture rounds for Dinkelbach surplus.
             if (!skipped_capture) {
                 const double round_draft = from_lookup
@@ -882,6 +929,7 @@ private:
     std::array<double, kMaxTrackedT + 1> pending_first_{};
     std::array<double, kMaxTrackedT + 1> override_cw_{};
     std::array<bool, kMaxTrackedT + 1> has_override_{};
+    std::array<bool, kMaxTrackedT + 1> warm_override_{};
     bool any_seen_ = false;
     double draft_ms_ = 0.45;
     double b2_ms_ = 0.35;

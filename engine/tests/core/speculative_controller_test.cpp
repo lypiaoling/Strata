@@ -576,9 +576,66 @@ void test_dinkelbach_global_surplus_selection() {
     CHECK(std::fabs(ctrl_online.global_rate() - r_before_spike) < 1e-6);
 }
 
+void test_warm_verify_costs() {
+    SpecControllerConfig cfg{};
+    cfg.ctrl_v2 = true;
+    SpeculativeController ctrl(cfg);
+    ctrl.set_cost_override(1, 6.0, true);
+    ctrl.set_cost_override(2, 8.0, true);
+    ctrl.set_cost_override(4, 13.0, true);
+    ctrl.set_cost_override(3, 0.0, true);
+    CHECK(ctrl.cost_of(1) == 6.0 && ctrl.cost_of(2) == 8.0);
+    CHECK(ctrl.cost_of(3) == 10.5);   // interpolate when warm-up couldn't run this width
+    ctrl.observe_verify(2, 80.0, 0, 1, 1, 0, false);
+    CHECK(ctrl.cost_of(2) == 8.0);   // rejected first-use spike doesn't retire the seed
+    ctrl.observe_verify(2, 9.0, 1, 1, 1, 0, false);
+    CHECK(ctrl.cost_of(2) == 9.0 && ctrl.cost_of(4) == 13.0);
+    ctrl.set_cost_override(2, 12.0);
+    ctrl.observe_verify(2, 10.0, 1, 1, 1, 0, false);
+    CHECK(ctrl.cost_of(2) == 12.0);   // explicit overrides remain fixed
+}
+
+void test_df2_adaptive_skip() {
+    using Action = Df2AdaptiveSkip::Action;
+    Df2AdaptiveSkip off(false);
+    for (int i = 0; i < 8; ++i) {
+        off.observe(1, 4, 0, Action::Draft);
+        CHECK(off.next() == Action::Draft);
+    }
+
+    Df2AdaptiveSkip low_acceptance(true);
+    CHECK(low_acceptance.next() == Action::Draft);
+    low_acceptance.observe(5, 4, 1, Action::Draft);
+    CHECK(low_acceptance.next() == Action::Draft);  // exactly at the threshold
+    low_acceptance.observe(5, 4, 0, Action::Draft);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(low_acceptance.next() == Action::Skip);
+        low_acceptance.observe(1, 0, 0, Action::Skip);
+    }
+    CHECK(low_acceptance.next() == Action::Probe);
+    low_acceptance.observe(2, 1, 0, Action::Probe);
+    for (int i = 0; i < 4; ++i) CHECK(low_acceptance.next() == Action::Skip);
+    CHECK(low_acceptance.next() == Action::Probe);
+    low_acceptance.observe(2, 1, 1, Action::Probe);
+    CHECK(low_acceptance.next() == Action::Draft);
+
+    Df2AdaptiveSkip solo_streak(true, 0.5);
+    solo_streak.observe(3, 2, 2, Action::Draft);
+    for (int i = 0; i < 3; ++i) {
+        CHECK(solo_streak.next() == Action::Draft);
+        solo_streak.observe(1, 0, 0, Action::Draft);
+    }
+    for (int i = 0; i < 4; ++i) CHECK(solo_streak.next() == Action::Skip);
+    CHECK(solo_streak.next() == Action::Probe);
+    solo_streak.observe(2, 1, 1, Action::Probe);
+    CHECK(solo_streak.next() == Action::Draft);
+}
+
 } // namespace
 
 int main() {
+    test_warm_verify_costs();
+    test_df2_adaptive_skip();
     test_draft_skip_and_ev_block2();
     test_no_s_mtp_17_dead_branch_and_bucket_alignment();
     test_tile_cliff_prefers_16_over_17_and_24();
