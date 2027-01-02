@@ -28,6 +28,7 @@
 #endif
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -45,14 +46,15 @@ using namespace pq;   // Tr, traits(), row_size_of(), blck_size_of(), flavour_*(
 #if defined(STRATA_OWN_CPU_QUANT)
 // Only AVX2 IQ4_XS consumes paired activations. The same packing serves the
 // single-token gate/up dot, x4 groups and trailing rows.
-sq::avx2::RowDots row_dots(int type, int n, const void* const* acts, int nt, bool allow_x4) {
+sq::avx2::RowDots row_dots(int type, int n, const void* const* acts, int nt, bool allow_x4,
+                          const Iq4PackedBlock* const* prepacked) {
     static const int mode = sq::dot_x4_mode(std::getenv("STRATA_DOT_X4"), std::getenv("STRATA_NO_DOT_X4"));
     const sq::DotKernel* one = traits(type).k;
     const sq::DotX4Kernel* four = allow_x4 && sq::dot_x4_enabled(mode, nt)
         ? sq::dot_x4_kernel((sq::Type)type, sq::Arith::Avx2) : nullptr;
 #if defined(__x86_64__) || defined(_M_X64)
     if (type == (int)sq::Type::IQ4_XS && one->isa == sq::Isa::Avx2 && (!four || four->isa == sq::Isa::Avx2))
-        return sq::avx2::prepare_iq4_xs(n, acts, nt, four != nullptr);
+        return sq::avx2::prepare_iq4_xs(n, acts, nt, four != nullptr, prepacked);
 #endif
     return {one->fn, four ? four->fn : nullptr, acts};
 }
@@ -295,6 +297,20 @@ int row_pf_hint() noexcept {
 }
 
 bool native_experts_available() noexcept { return true; }
+
+bool native_iq4_prepack_enabled(int type, int64_t n, size_t tail_off) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (type != 23 || n <= 0 || n > INT_MAX || n % 256 != 0 || tail_off != 0 || !cpu_avx2_ok())
+        return false;
+    if (std::getenv("STRATA_NO_IQ256") != nullptr ||
+        (cpu_vnni_ok() && std::getenv("STRATA_NO_AVX512") == nullptr))
+        return false;
+    const char* v = std::getenv("STRATA_IQ4_PREPACK");
+    return v == nullptr || std::strcmp(v, "0") != 0;
+#else
+    return false;
+#endif
+}
 
 // The "is this format handled by that kernel" questions, answered here and not next to the kernels: iq_avx512.cpp is
 // compiled for AVX-512 and iq_avx2.cpp / kq_avx2.cpp for AVX2, and native_gu_rows asks these on every CPU before it
@@ -686,7 +702,7 @@ int native_gu_mt_min(int gu_type) {
 
 template <NativeArithmetic Arithmetic>
 void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
-                    int r0, int r1) {
+                    int r0, int r1, const Iq4PackedBlock* const* prepacked) {
     if (nt <= 0 || r0 >= r1) return;
 #if defined(STRATA_HAVE_Q4S)
     if (f.gu_type == strata::core::kNativeTypeQ4s) {   // a blob with its 256-B Q4S header in front (q4s_cpu.cpp)
@@ -858,7 +874,7 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
                 return;
             }
             if (avx2 && flavour_avx2() && !flavour_avx512() && f.tail_off == 0 && iq256x_supported(f.gu_type)) {
-                iq256x_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+                iq256x_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1, prepacked);
                 return;
             }
 #endif
@@ -869,7 +885,7 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
                 return;
             }
             if (avx2 && iq256_supported(f.gu_type)) {
-                iq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+                iq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1, prepacked);
                 return;
             }
         }
@@ -903,7 +919,7 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         return;
     }
 #if defined(STRATA_OWN_CPU_QUANT)
-    const auto dot = row_dots(f.gu_type, n, act, nt, Arithmetic == NativeArithmetic::Default || flavour_avx2());
+    const auto dot = row_dots(f.gu_type, n, act, nt, Arithmetic == NativeArithmetic::Default || flavour_avx2(), prepacked);
     act = dot.acts;
 #else
     const Tr dot = traits(f.gu_type);
@@ -979,7 +995,7 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
 
 template <NativeArithmetic Arithmetic>
 void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
-                      int r0, int r1) {
+                      int r0, int r1, const Iq4PackedBlock* const* prepacked) {
     if (nt <= 0 || r0 >= r1) return;
 #if defined(STRATA_HAVE_Q4S)
     if (f.d_type == strata::core::kNativeTypeQ4s) {
@@ -1148,10 +1164,10 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     if (avx2_iq_down && nt >= 2 && f.tail_off == 0 &&
         (Arithmetic == NativeArithmetic::Default || (flavour_avx2() && !flavour_avx512())) &&
         iq256x_supported(f.d_type)) {
-        iq256x_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        iq256x_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1, prepacked);
         return;
     }
-    const auto dot = row_dots(f.d_type, n, hq, nt, Arithmetic == NativeArithmetic::Default || flavour_avx2());
+    const auto dot = row_dots(f.d_type, n, hq, nt, Arithmetic == NativeArithmetic::Default || flavour_avx2(), prepacked);
     hq = dot.acts;
 #else
     const Tr dot = traits(f.d_type);
@@ -1192,23 +1208,23 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
 // Keep one dispatch implementation: only width-sensitive IQ kernels need a different arithmetic path.
 // Already invariant kernels (including NVFP4) retain their shared decoding and scale handling.
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt,
-                    float* const* ff, int r0, int r1) {
-    native_gu_rows_impl<NativeArithmetic::Default>(f, blob, act, nt, ff, r0, r1);
+                    float* const* ff, int r0, int r1, const Iq4PackedBlock* const* prepacked) {
+    native_gu_rows_impl<NativeArithmetic::Default>(f, blob, act, nt, ff, r0, r1, prepacked);
 }
 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt,
-                      float* const* out, int r0, int r1) {
-    native_down_rows_impl<NativeArithmetic::Default>(f, blob, hq, nt, out, r0, r1);
+                      float* const* out, int r0, int r1, const Iq4PackedBlock* const* prepacked) {
+    native_down_rows_impl<NativeArithmetic::Default>(f, blob, hq, nt, out, r0, r1, prepacked);
 }
 
 void native_gu_rows_invariant(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt,
-                              float* const* ff, int r0, int r1) {
-    native_gu_rows_impl<NativeArithmetic::WindowInvariant>(f, blob, act, nt, ff, r0, r1);
+                              float* const* ff, int r0, int r1, const Iq4PackedBlock* const* prepacked) {
+    native_gu_rows_impl<NativeArithmetic::WindowInvariant>(f, blob, act, nt, ff, r0, r1, prepacked);
 }
 
 void native_down_rows_invariant(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt,
-                                float* const* out, int r0, int r1) {
-    native_down_rows_impl<NativeArithmetic::WindowInvariant>(f, blob, hq, nt, out, r0, r1);
+                                float* const* out, int r0, int r1, const Iq4PackedBlock* const* prepacked) {
+    native_down_rows_impl<NativeArithmetic::WindowInvariant>(f, blob, hq, nt, out, r0, r1, prepacked);
 }
 
 }  // namespace strata::kernels::cpu

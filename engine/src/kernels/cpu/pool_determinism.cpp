@@ -121,8 +121,8 @@ void mask_zero_block_sums(uint8_t* p, int act_type, size_t bytes) {
     }
 }
 
-using GuFn = void (*)(const kc::NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int);
-using DnFn = void (*)(const kc::NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int);
+using GuFn = decltype(&kc::native_gu_rows);
+using DnFn = decltype(&kc::native_down_rows);
 
 // one pass over rows [0, kFF) (gate/up) and [0, kH) (down) in `chunks` pieces taken by `threads` threads; the outputs are the flat [t][row] arrays
 void run_pass(const Case& c, const Acts& ac, int nt, GuFn gu, DnFn dn, int threads, const std::vector<int>& cuts_gu, const std::vector<int>& cuts_dn, float init,
@@ -136,12 +136,12 @@ void run_pass(const Case& c, const Acts& ac, int nt, GuFn gu, DnFn dn, int threa
         for (;;) {
             const int i = next_gu.fetch_add(1);
             if (i + 1 >= (int) cuts_gu.size()) break;
-            gu(c.f, c.blob.data(), ac.ap.data(), nt, fp.data(), cuts_gu[i], cuts_gu[i + 1]);
+            gu(c.f, c.blob.data(), ac.ap.data(), nt, fp.data(), cuts_gu[i], cuts_gu[i + 1], nullptr);
         }
         for (;;) {
             const int i = next_dn.fetch_add(1);
             if (i + 1 >= (int) cuts_dn.size()) break;
-            dn(c.f, c.blob.data(), ac.hp.data(), nt, op.data(), cuts_dn[i], cuts_dn[i + 1]);
+            dn(c.f, c.blob.data(), ac.hp.data(), nt, op.data(), cuts_dn[i], cuts_dn[i + 1], nullptr);
         }
     };
     if (threads <= 1) {

@@ -154,9 +154,9 @@ if(STRATA_BUILD_TESTS OR STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(split_ring_test src/program/split_ring_test.cpp)
   target_include_directories(split_ring_test PRIVATE include)
   add_test(NAME split_ring_test COMMAND split_ring_test)
-  # #5800: the split engine's load-time conversion on several threads gives the same bytes as on one (a synthetic GGUF; POSIX mmap, so not on Windows; the
-  # split engine itself is built only with STRATA_BUILD_SPLIT, this test does not need it)
-  if(UNIX)
+  # #5800: the split engine's load-time conversion gives the same bytes on several threads as on one.
+  # The synthetic GGUF test compiles the Linux O_DIRECT reader and does not need STRATA_BUILD_SPLIT.
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(Threads REQUIRED)
     add_executable(split_convert_parallel_test src/split/tools/convert_parallel_test.cpp src/split/src/gguf.cpp)
     target_include_directories(split_convert_parallel_test PRIVATE src/split/src src/split/tools)
@@ -659,6 +659,9 @@ macro(strata_cpu_native_experts)
     target_link_libraries(pool_tasks_test PRIVATE strata_kernels_cpu)
     add_test(NAME pool_tasks_test COMMAND pool_tasks_test)
     set_tests_properties(pool_tasks_test PROPERTIES TIMEOUT 180)
+    add_test(NAME pool_iq4_prepacked COMMAND pool_tasks_test --iq4-prepacked)
+    set_tests_properties(pool_iq4_prepacked PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180
+                         ENVIRONMENT "STRATA_FORCE_AVX2=1;STRATA_NUMA_POOL=0")
     add_test(NAME router_dot_parity COMMAND router_dot_parity)
     add_test(NAME router_dot_parity_avx COMMAND ${CMAKE_COMMAND} -E env STRATA_FORCE_ISA=avx $<TARGET_FILE:router_dot_parity>)
   endif()

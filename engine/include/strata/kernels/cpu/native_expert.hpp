@@ -16,7 +16,13 @@
 #include "strata/core/q4s_header.hpp"
 #endif
 
+namespace strata::quant::avx2 {
+struct Iq4PackedBlock;
+}
+
 namespace strata::kernels::cpu {
+
+using strata::quant::avx2::Iq4PackedBlock;
 
 /// Bytes of the quantized activation of a row of `n` values: the larger of Q8_K (292 bytes per 256) and a 32-block
 /// format at 36 bytes per 32 (Q8_1 and friends).
@@ -76,6 +82,8 @@ constexpr size_t kNvfp4Tail = 16;
 
 /// Whether this build has the ggml-cpu path.
 bool native_experts_available() noexcept;
+/// Whether a native row can share prepacked IQ4_XS activation bytes on this CPU. STRATA_IQ4_PREPACK=0 disables sharing.
+bool native_iq4_prepack_enabled(int ggml_type, int64_t n, size_t tail_off) noexcept;
 /// Fills `f` for a layer; false (with a reason) when ggml-cpu has no dot product for a type.
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err);
 
@@ -89,17 +97,17 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst);
 int native_gu_mt_min(int gu_type);
 /// ff[t][r] = silu(gate_r . a[t]) * (up_r . a[t]) for rows r in [r0, r1), `nt` tokens.
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
-                    int r0, int r1);
+                    int r0, int r1, const Iq4PackedBlock* const* prepacked = nullptr);
 /// out[t][r] = down_r . hq[t] for rows r in [r0, r1).
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
-                      int r0, int r1);
+                      int r0, int r1, const Iq4PackedBlock* const* prepacked = nullptr);
 
 /// Same per-token result as the corresponding legacy nt=1 call on this build and CPU.
 /// Kernels that already satisfy this contract retain their grouped execution.
 void native_gu_rows_invariant(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt,
-                              float* const* ff, int r0, int r1);
+                              float* const* ff, int r0, int r1, const Iq4PackedBlock* const* prepacked = nullptr);
 void native_down_rows_invariant(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt,
-                                float* const* out, int r0, int r1);
+                                float* const* out, int r0, int r1, const Iq4PackedBlock* const* prepacked = nullptr);
 #if defined(STRATA_HAVE_Q4S)
 
 /// Q4S (.strata Section 4) per-expert CPU row kernels (0-ULP bit-exact to q4_moe_cpu.cpp::expert_forward).

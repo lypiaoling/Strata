@@ -1,6 +1,8 @@
 // Shared by the AVX2 quant dots and expert rows. Only the activation bytes change order.
 #pragma once
 
+#include "strata/quant/iq4_xs_avx2.hpp"
+
 #include <immintrin.h>
 
 #include <atomic>
@@ -14,10 +16,16 @@ namespace strata::quant::avx2::iq4 {
 struct Pair {
     __m256i lo, hi;
 };
-struct Block {
-    Pair pair[4];
-};
+using Block = Iq4PackedBlock;
 static_assert(sizeof(Block) == 256);
+
+inline __m256i load_lo(const Block& block, int k) {
+    return _mm256_load_si256((const __m256i*)(block.bytes + 64 * k));
+}
+
+inline __m256i load_hi(const Block& block, int k) {
+    return _mm256_load_si256((const __m256i*)(block.bytes + 64 * k + 32));
+}
 
 // Each half of a YMM holds the same 16 positions of two consecutive 32-value groups.
 inline __m256i load_halves(const uint8_t* p) {
@@ -29,24 +37,34 @@ inline Block pack(const uint8_t* qs) {
     Block b;
     for (int k = 0; k < 4; ++k) {
         const uint8_t* p = qs + 64 * k;
-        b.pair[k] = {load_halves(p), load_halves(p + 16)};
+        _mm256_store_si256((__m256i*)(b.bytes + 64 * k), load_halves(p));
+        _mm256_store_si256((__m256i*)(b.bytes + 64 * k + 32), load_halves(p + 16));
     }
     return b;
 }
 
-// One scratch buffer per worker, rebuilt even if a token reuses the same address.
-// d and bsums stay in the original Q8_K blocks. The 2048-value case uses 2 KiB per token.
-inline const Block* prepare(const void* const* acts, int nt, int nb) {
+inline void pack_token(const void* act, int nb, Block* dst) {
     static_assert(sizeof(block_q8_K) == 292 && offsetof(block_q8_K, qs) == 4);
+    const auto* y = (const uint8_t*)act;
+    for (int i = 0; i < nb; ++i)
+        dst[i] = pack(y + (size_t)i * sizeof(block_q8_K) + offsetof(block_q8_K, qs));
+}
+
+// Scratch stays local to the worker on the fallback path. With shared packing,
+// each token points straight into the caller's storage.
+inline const Block* const* prepare(const void* const* acts, int nt, int nb, const Block* const* prepacked) {
+    if (prepacked) return prepacked;
     static thread_local std::vector<Block> buf;
+    static thread_local std::vector<const Block*> views;
     const size_t count = (size_t)nt * nb;
     if (buf.size() < count) buf.resize(count);
+    views.resize(nt);
     for (int t = 0; t < nt; ++t) {
-        const auto* y = (const uint8_t*)acts[t];
-        for (int i = 0; i < nb; ++i)
-            buf[(size_t)t * nb + i] = pack(y + (size_t)i * sizeof(block_q8_K) + offsetof(block_q8_K, qs));
+        auto* dst = buf.data() + (size_t)t * nb;
+        pack_token(acts[t], nb, dst);
+        views[t] = dst;
     }
-    return buf.data();
+    return views.data();
 }
 
 // Keep even scales in the low 128 bits, odd scales in the high 128 bits. One lane-local
@@ -107,7 +125,7 @@ inline void gate_up_lanes(const uint8_t* gate, const uint8_t* up, const Block& a
     const __m256i gs = scales(gate), us = scales(up);
     Pair g = {}, u = {};
     for (int k = 0; k < 4; ++k) {
-        const Pair a = aq.pair[k];
+        const Pair a = {load_lo(aq, k), load_hi(aq, k)};
         accumulate(g, decode(gate, k, table, gs), a);
         // Keep the loads interleaved even after unrolling. Without this compiler
         // barrier Clang does all of gate first and spills the shared activations.

@@ -33,6 +33,7 @@
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool_plan.hpp"
+#include "strata/quant/iq4_xs_avx2.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -44,6 +45,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace strata::kernels::cpu {
@@ -429,10 +431,21 @@ private:
         alignas(64) float ff[MAXT][FF];
         ActQ a2[MAXT];
         alignas(64) uint8_t hq[MAXT][kNativeHBytes];   // plan v0.3 P6: native down activations
+        alignas(64) const Iq4PackedBlock* gu_iq4[MAXT] = {};
+        std::vector<Iq4PackedBlock> dn_iq4;
     };
     const NativeFmt* nfmt_ = nullptr;
     NativeArithmetic narithmetic_ = NativeArithmetic::Default;
     std::vector<SplitBufMulti> split_multi_;
+    // Gate/up packs are shared by jobs with the same activation pointer for this batch.
+    std::vector<Iq4PackedBlock> gu_iq4_buf_;
+    std::vector<const void*> gu_iq4_keys_;
+    std::unordered_map<const void*, size_t> gu_iq4_idx_;
+    bool gu_iq4_on_ = false, dn_iq4_on_ = false;
+    int dn_iq4_nb_ = 0;
+    void prepare_native_iq4(int nb);
+    void pack_native_down_iq4(int e);
+    const Iq4PackedBlock* const* native_down_iq4_views(int e, const Iq4PackedBlock** views) const;
     // STRATA_NUMA_SPLIT=1 (opt-in, Linux, exactly 2 nodes): in the native row phases (modes 5/6) every expert's rows
     // are cut into one slice per NUMA node (slice k = rows [per*k/2, per*(k+1)/2) of the gate/up or down matrix, the
     // part the resident complement places on node k in step B), and each node's threads claim and count on their own

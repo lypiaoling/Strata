@@ -299,7 +299,7 @@ inline void row_dot_iq1m(const uint8_t* row, int nblocks, const block_q8_K* cons
 }
 
 template <int NT, bool EX> STRATA_ROWS_FN
-inline void row_dot_iq4_xs(const uint8_t* row, int nb, const block_q8_K* const* y, const iq4::Block* aq, float* res) {
+inline void row_dot_iq4_xs(const uint8_t* row, int nb, const block_q8_K* const* y, const iq4::Block* const* aq, float* res) {
     static_assert(NT >= 1 && NT <= 3);
     const int pf = prefetch_distance();
     const __m256i table = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)kvalues_iq4nl));
@@ -313,9 +313,9 @@ inline void row_dot_iq4_xs(const uint8_t* row, int nb, const block_q8_K* const* 
             const auto w = iq4::decode(blk, k, table, sc);
             const auto abs_lo = _mm256_abs_epi8(w.lo), abs_hi = _mm256_abs_epi8(w.hi);
             for (int t = 0; t < NT; ++t) {
-                const auto& a = aq[(size_t)t * nb + i].pair[k];
-                lo[t] = madd_add(lo[t], iq4::products_preabs(abs_lo, w.lo, a.lo), w.scale);
-                hi[t] = madd_add(hi[t], iq4::products_preabs(abs_hi, w.hi, a.hi), w.scale);
+                const auto& a = aq[t][i];
+                lo[t] = madd_add(lo[t], iq4::products_preabs(abs_lo, w.lo, iq4::load_lo(a, k)), w.scale);
+                hi[t] = madd_add(hi[t], iq4::products_preabs(abs_hi, w.hi, iq4::load_hi(a, k)), w.scale);
             }
         }
         const float dx = h2f(u16(blk));
@@ -328,8 +328,8 @@ inline void row_dot_iq4_xs(const uint8_t* row, int nb, const block_q8_K* const* 
     for (int t = 0; t < NT; ++t) res[t] = EX ? ggml_hsum8(acc[t]) : hsum8(acc[t]);
 }
 
-STRATA_ROWS_FN inline void iq4_xs_tile_block(const uint8_t* blk, int i, int nb, const block_q8_K* const* y,
-                                            const iq4::Block* aq, int nt, __m256i table, __m256* acc) {
+STRATA_ROWS_FN inline void iq4_xs_tile_block(const uint8_t* blk, int i, const block_q8_K* const* y,
+                                            const iq4::Block* const* aq, int nt, __m256i table, __m256* acc) {
     // Decode one block for the whole tile. The 640-byte decode and float accumulators stay in L1.
     Iq4Dec dec[4];
     const __m256i sc = iq4::scales(blk);
@@ -340,8 +340,8 @@ STRATA_ROWS_FN inline void iq4_xs_tile_block(const uint8_t* blk, int i, int nb, 
     const float dx = h2f(u16(blk));
     int t = 0;
     for (; t + 1 < nt; t += 2) {
-        const auto* a0 = aq + (size_t)t * nb + i;
-        const auto* a1 = a0 + nb;
+        const auto* a0 = aq[t] + i;
+        const auto* a1 = aq[t + 1] + i;
         __m256i lo0 = {}, hi0 = {}, lo1 = {}, hi1 = {};
         // Load one decoded group at a time to keep the live vectors within the AVX2 register budget.
 #if defined(__clang__)
@@ -351,12 +351,12 @@ STRATA_ROWS_FN inline void iq4_xs_tile_block(const uint8_t* blk, int i, int nb, 
 #endif
         for (int k = 0; k < 4; ++k) {
             const auto& w = dec[k];
-            lo0 = madd_add(lo0, iq4::products_preabs(w.abs_lo, w.w_lo, a0->pair[k].lo), w.scale);
-            lo1 = madd_add(lo1, iq4::products_preabs(w.abs_lo, w.w_lo, a1->pair[k].lo), w.scale);
+            lo0 = madd_add(lo0, iq4::products_preabs(w.abs_lo, w.w_lo, iq4::load_lo(*a0, k)), w.scale);
+            lo1 = madd_add(lo1, iq4::products_preabs(w.abs_lo, w.w_lo, iq4::load_lo(*a1, k)), w.scale);
             // Keep the high-half loads from overlapping the live low-half vectors.
             std::atomic_signal_fence(std::memory_order_acq_rel);
-            hi0 = madd_add(hi0, iq4::products_preabs(w.abs_hi, w.w_hi, a0->pair[k].hi), w.scale);
-            hi1 = madd_add(hi1, iq4::products_preabs(w.abs_hi, w.w_hi, a1->pair[k].hi), w.scale);
+            hi0 = madd_add(hi0, iq4::products_preabs(w.abs_hi, w.w_hi, iq4::load_hi(*a0, k)), w.scale);
+            hi1 = madd_add(hi1, iq4::products_preabs(w.abs_hi, w.w_hi, iq4::load_hi(*a1, k)), w.scale);
         }
         const __m256 lanes0 = _mm256_cvtepi32_ps(iq4::lanes(lo0, hi0));
         const __m256 lanes1 = _mm256_cvtepi32_ps(iq4::lanes(lo1, hi1));
@@ -364,7 +364,7 @@ STRATA_ROWS_FN inline void iq4_xs_tile_block(const uint8_t* blk, int i, int nb, 
         acc[t + 1] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t + 1][i].d), lanes1, acc[t + 1]);
     }
     if (t < nt) {
-        const auto& a = aq[(size_t)t * nb + i];
+        const auto& a = aq[t][i];
         __m256i lo = {}, hi = {};
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
@@ -373,8 +373,8 @@ STRATA_ROWS_FN inline void iq4_xs_tile_block(const uint8_t* blk, int i, int nb, 
 #endif
         for (int k = 0; k < 4; ++k) {
             const auto& w = dec[k];
-            lo = madd_add(lo, iq4::products_preabs(w.abs_lo, w.w_lo, a.pair[k].lo), w.scale);
-            hi = madd_add(hi, iq4::products_preabs(w.abs_hi, w.w_hi, a.pair[k].hi), w.scale);
+            lo = madd_add(lo, iq4::products_preabs(w.abs_lo, w.w_lo, iq4::load_lo(a, k)), w.scale);
+            hi = madd_add(hi, iq4::products_preabs(w.abs_hi, w.w_hi, iq4::load_hi(a, k)), w.scale);
         }
         const __m256 lanes = _mm256_cvtepi32_ps(iq4::lanes(lo, hi));
         acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), lanes, acc[t]);
@@ -383,7 +383,7 @@ STRATA_ROWS_FN inline void iq4_xs_tile_block(const uint8_t* blk, int i, int nb, 
 
 // y and aq describe one tile of at most kIq4Tile tokens. Gate and up use the same activation block at each i.
 template <bool EX, bool GU = false> STRATA_ROWS_FN
-void row_dot_iq4_xs_tiled(const uint8_t* row, int nb, const block_q8_K* const* y, const iq4::Block* aq, int nt,
+void row_dot_iq4_xs_tiled(const uint8_t* row, int nb, const block_q8_K* const* y, const iq4::Block* const* aq, int nt,
                          float* res, const uint8_t* up = nullptr, float* up_res = nullptr) {
     const int pf = prefetch_distance();
     const __m256i table = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)kvalues_iq4nl));
@@ -393,8 +393,8 @@ void row_dot_iq4_xs_tiled(const uint8_t* row, int nb, const block_q8_K* const* y
         const size_t off = (size_t)i * sizeof(block_iq4_xs);
         rows_ahead(row + off, pf);
         if constexpr (GU) rows_ahead(up + off, pf);
-        iq4_xs_tile_block(row + off, i, nb, y, aq, nt, table, acc);
-        if constexpr (GU) iq4_xs_tile_block(up + off, i, nb, y, aq, nt, table, up_acc);
+        iq4_xs_tile_block(row + off, i, y, aq, nt, table, acc);
+        if constexpr (GU) iq4_xs_tile_block(up + off, i, y, aq, nt, table, up_acc);
     }
     for (int t = 0; t < nt; ++t) {
         res[t] = EX ? ggml_hsum8(acc[t]) : hsum8(acc[t]);
@@ -404,14 +404,13 @@ void row_dot_iq4_xs_tiled(const uint8_t* row, int nb, const block_q8_K* const* y
 
 template <bool EX, bool GU> STRATA_ROWS_FN
 void iq4_xs_rows_tiled(const uint8_t* w, size_t row_bytes, size_t up_off, int n, const void* const* act,
-                       int nt, float* const* out, int r0, int r1) {
+                       int nt, float* const* out, int r0, int r1, const Iq4PackedBlock* const* prepacked) {
     const int nb = n / QK_K;
     for (int t0 = 0; t0 < nt; t0 += kIq4Tile) {
         const int tt = nt - t0 < kIq4Tile ? nt - t0 : kIq4Tile;
         const block_q8_K* y[kIq4Tile];
         for (int t = 0; t < tt; ++t) y[t] = (const block_q8_K*) act[t0 + t];
-        // Pack once per tile and reuse across rows (40 KiB of packed activations at n = 2560).
-        const auto* aq = iq4::prepare(act + t0, tt, nb);
+        const auto* aq = iq4::prepare(act + t0, tt, nb, prepacked ? prepacked + t0 : nullptr);
         float res[kIq4Tile], up[kIq4Tile];
         for (int r = r0; r < r1; ++r) {
             const uint8_t* row = w + (size_t)r * row_bytes;
@@ -428,7 +427,7 @@ void iq4_xs_rows_tiled(const uint8_t* w, size_t row_bytes, size_t up_off, int n,
 
 template <int TY, int NT, bool EX = false> STRATA_ROWS_FN
 inline void row_dot_any(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res,
-                        const int16_t* const* aux, const iq4::Block* aq) {
+                        const int16_t* const* aux, const iq4::Block* const* aq) {
     if constexpr (TY == 29) row_dot_iq1m<NT>(row, nblocks, y, aux, res);
     else if constexpr (TY == 17) row_dot_iq2xs<NT, EX>(row, nblocks, y, res);
     else if constexpr (TY == 23) row_dot_iq4_xs<NT, EX>(row, nblocks, y, aq, res);
@@ -437,7 +436,7 @@ inline void row_dot_any(const uint8_t* row, int nblocks, const block_q8_K* const
 
 template <int TY, int NT, bool EX> STRATA_ROWS_FN
 void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, float* const* ff,
-             int r0, int r1) {
+             int r0, int r1, const Iq4PackedBlock* const* prepacked = nullptr) {
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     const int nb = n / QK_K;
@@ -450,13 +449,13 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
             aux[t] = pre.data() + (size_t) t * nb * 128;
         }
     }
-    const auto* aq = TY == 23 ? iq4::prepare(act, NT, nb) : nullptr;
+    const auto* aq = TY == 23 ? iq4::prepare(act, NT, nb, prepacked) : nullptr;
     float g[NT], u[NT];
     for (int r = r0; r < r1; ++r) {
         const uint8_t* gr = blob + (size_t)r * gu_row;
         if constexpr (TY == 23 && NT == 1 && !STRATA_ROWS_VNNI) {
             const int pf = prefetch_distance();
-            const auto acc = iq4::gate_up(nb, gr, gr + up_off, (const uint8_t*)y[0], aq,
+            const auto acc = iq4::gate_up(nb, gr, gr + up_off, (const uint8_t*)y[0], aq[0],
                                           [pf](const uint8_t* b) { rows_ahead(b, pf); });
             g[0] = EX ? ggml_hsum8(acc.gate) : hsum8(acc.gate);
             u[0] = EX ? ggml_hsum8(acc.up) : hsum8(acc.up);
@@ -469,7 +468,8 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
 }
 
 template <int TY, int NT, bool EX> STRATA_ROWS_FN
-void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
+void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out,
+              int r0, int r1, const Iq4PackedBlock* const* prepacked = nullptr) {
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     const int nb = n / QK_K;
@@ -482,7 +482,7 @@ void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act,
             aux[t] = pre.data() + (size_t) t * nb * 128;
         }
     }
-    const auto* aq = TY == 23 ? iq4::prepare(act, NT, nb) : nullptr;
+    const auto* aq = TY == 23 ? iq4::prepare(act, NT, nb, prepacked) : nullptr;
     float res[NT];
     for (int r = r0; r < r1; ++r) {
         row_dot_any<TY, NT, EX>(w + (size_t) r * row_bytes, nb, y, res, aux, aq);
@@ -672,14 +672,14 @@ void dot_rows_wide_iq1m(const uint8_t* w, size_t row_bytes, int n, const void* c
 
 template <int TY, bool EX> STRATA_ROWS_FN
 void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
-                float* const* ff, int r0, int r1) {
+                float* const* ff, int r0, int r1, const Iq4PackedBlock* const* prepacked = nullptr) {
     switch (nt) {
-        case 1: gu_rows<TY, 1, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); return;
-        case 2: gu_rows<TY, 2, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); return;
-        case 3: gu_rows<TY, 3, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); return;
+        case 1: gu_rows<TY, 1, EX>(blob, gu_row, up_off, n, act, ff, r0, r1, prepacked); return;
+        case 2: gu_rows<TY, 2, EX>(blob, gu_row, up_off, n, act, ff, r0, r1, prepacked); return;
+        case 3: gu_rows<TY, 3, EX>(blob, gu_row, up_off, n, act, ff, r0, r1, prepacked); return;
     }
     if constexpr (TY == 23) {
-        if (nt >= 4) iq4_xs_rows_tiled<EX, true>(blob, gu_row, up_off, n, act, nt, ff, r0, r1);
+        if (nt >= 4) iq4_xs_rows_tiled<EX, true>(blob, gu_row, up_off, n, act, nt, ff, r0, r1, prepacked);
     } else switch (nt) {
         case 4: gu_rows<TY, 4, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 5: gu_rows<TY, 5, EX>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
@@ -691,7 +691,7 @@ void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n
 
 template <int TY, bool EX> STRATA_ROWS_FN
 void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0,
-                 int r1) {
+                 int r1, const Iq4PackedBlock* const* prepacked = nullptr) {
     // IQ4_XS uses its own tile with signed activations to preserve the -128 wrap.
     if constexpr (EX && TY != 23) {
         if (nt >= 7) {   // (a prompt chunk's tokens: one decode of a block for all of them)
@@ -701,12 +701,12 @@ void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* 
         }
     }
     switch (nt) {
-        case 1: dot_rows<TY, 1, EX>(w, row_bytes, n, act, out, r0, r1); return;
-        case 2: dot_rows<TY, 2, EX>(w, row_bytes, n, act, out, r0, r1); return;
-        case 3: dot_rows<TY, 3, EX>(w, row_bytes, n, act, out, r0, r1); return;
+        case 1: dot_rows<TY, 1, EX>(w, row_bytes, n, act, out, r0, r1, prepacked); return;
+        case 2: dot_rows<TY, 2, EX>(w, row_bytes, n, act, out, r0, r1, prepacked); return;
+        case 3: dot_rows<TY, 3, EX>(w, row_bytes, n, act, out, r0, r1, prepacked); return;
     }
     if constexpr (TY == 23) {
-        if (nt >= 4) iq4_xs_rows_tiled<EX, false>(w, row_bytes, 0, n, act, nt, out, r0, r1);
+        if (nt >= 4) iq4_xs_rows_tiled<EX, false>(w, row_bytes, 0, n, act, nt, out, r0, r1, prepacked);
     } else switch (nt) {
         case 4: dot_rows<TY, 4, EX>(w, row_bytes, n, act, out, r0, r1); break;
         case 5: if constexpr (EX) { dot_rows<TY, 5, EX>(w, row_bytes, n, act, out, r0, r1); break; }   // (the DeepSeek lane's verify
@@ -723,14 +723,14 @@ void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* 
 // The decode of each format for a variant: the gathered one (kIq256Gather) for IQ3_XXS, IQ3_S and IQ2_S.
 template <bool G, bool EX = false> STRATA_ROWS_FN
 void gu_type(int type, int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
-             float* const* ff, int r0, int r1) {
+             float* const* ff, int r0, int r1, const Iq4PackedBlock* const* prepacked) {
     switch (type) {
         case 16: gu_rows_nt<16, EX>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 17: gu_rows_nt<17, EX>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 18: gu_rows_nt<G ? 118 : 18, EX>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 21: gu_rows_nt<G ? 121 : 21, EX>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 22: gu_rows_nt<G ? 122 : 22, EX>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 23: gu_rows_nt<23, EX>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 23: gu_rows_nt<23, EX>(nt, blob, gu_row, up_off, n, act, ff, r0, r1, prepacked); break;
         case 29: gu_rows_nt<29, EX>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         default: break;
     }
@@ -738,14 +738,14 @@ void gu_type(int type, int nt, const uint8_t* blob, size_t gu_row, size_t up_off
 
 template <bool G, bool EX = false> STRATA_ROWS_FN
 void dot_type(int type, int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out,
-              int r0, int r1) {
+              int r0, int r1, const Iq4PackedBlock* const* prepacked) {
     switch (type) {
         case 16: dot_rows_nt<16, EX>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 17: dot_rows_nt<17, EX>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 18: dot_rows_nt<G ? 118 : 18, EX>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 21: dot_rows_nt<G ? 121 : 21, EX>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 22: dot_rows_nt<G ? 122 : 22, EX>(nt, w, row_bytes, n, act, out, r0, r1); break;
-        case 23: dot_rows_nt<23, EX>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case 23: dot_rows_nt<23, EX>(nt, w, row_bytes, n, act, out, r0, r1, prepacked); break;
         case 29: dot_rows_nt<29, EX>(nt, w, row_bytes, n, act, out, r0, r1); break;
         default: break;
     }

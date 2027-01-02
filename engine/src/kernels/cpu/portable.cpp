@@ -133,21 +133,21 @@ void iq512_fused_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* c
     unsupported("the AVX-512 fused gate/up kernel");
 }
 bool iq256x_supported(int) noexcept { return false; }   // (the DeepSeek CPU lane's multi-token rows: ggml-cpu's NEON dots instead)
-void iq256x_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+void iq256x_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int, const Iq4PackedBlock* const*) {
     unsupported("the AVX2 multi-token i-quant rows");
 }
 int iq256_variant() noexcept { return 0; }
 int iq256_variants() noexcept { return 0; }
-void iq256_gu_rows_v(int, int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
+void iq256_gu_rows_v(int, int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int, const Iq4PackedBlock* const*) {
     unsupported("the AVX-2 i-quant kernel");
 }
-void iq256_rows_v(int, int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+void iq256_rows_v(int, int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int, const Iq4PackedBlock* const*) {
     unsupported("the AVX-2 i-quant kernel");
 }
-void iq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
+void iq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int, const Iq4PackedBlock* const*) {
     unsupported("the AVX-2 i-quant kernel");
 }
-void iq256_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+void iq256_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int, const Iq4PackedBlock* const*) {
     unsupported("the AVX-2 i-quant kernel");
 }
 void iq4nl256_down_rows_v(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {

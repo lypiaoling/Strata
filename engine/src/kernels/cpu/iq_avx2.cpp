@@ -490,74 +490,80 @@ int iq256_variant() noexcept {
 
 int iq256_variants() noexcept { return kIq256Gather | (vnni_on() ? kIq256Vnni : 0); }
 
+#if defined(__x86_64__) || defined(_M_X64)
+void iq4_pack_q8k_avx2(int n, const void* act, Iq4PackedBlock* dst) {
+    iq4::pack_token(act, n / QK_K, dst);
+}
+#endif
+
 void iq256_gu_rows_v(int variant, int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
-                     const void* const* act, int nt, float* const* ff, int r0, int r1) {
+                     const void* const* act, int nt, float* const* ff, int r0, int r1, const Iq4PackedBlock* const* prepacked) {
     const bool g = (variant & kIq256Gather) != 0;
 #if STRATA_AVXVNNI
     if (variant & kIq256Vnni) {
-        if (g) vnni::gu_type<true>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1);
-        else vnni::gu_type<false>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1);
+        if (g) vnni::gu_type<true>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1, prepacked);
+        else vnni::gu_type<false>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1, prepacked);
         return;
     }
 #endif
-    if (g) plain::gu_type<true>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1);
-    else plain::gu_type<false>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1);
+    if (g) plain::gu_type<true>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1, prepacked);
+    else plain::gu_type<false>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1, prepacked);
 }
 
 void iq256_rows_v(int variant, int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
-                  float* const* out, int r0, int r1) {
+                  float* const* out, int r0, int r1, const Iq4PackedBlock* const* prepacked) {
     const bool g = (variant & kIq256Gather) != 0;
 #if STRATA_AVXVNNI
     if (variant & kIq256Vnni) {
-        if (g) vnni::dot_type<true>(type, nt, w, row_bytes, n, act, out, r0, r1);
-        else vnni::dot_type<false>(type, nt, w, row_bytes, n, act, out, r0, r1);
+        if (g) vnni::dot_type<true>(type, nt, w, row_bytes, n, act, out, r0, r1, prepacked);
+        else vnni::dot_type<false>(type, nt, w, row_bytes, n, act, out, r0, r1, prepacked);
         return;
     }
 #endif
-    if (g) plain::dot_type<true>(type, nt, w, row_bytes, n, act, out, r0, r1);
-    else plain::dot_type<false>(type, nt, w, row_bytes, n, act, out, r0, r1);
+    if (g) plain::dot_type<true>(type, nt, w, row_bytes, n, act, out, r0, r1, prepacked);
+    else plain::dot_type<false>(type, nt, w, row_bytes, n, act, out, r0, r1, prepacked);
 }
 
 void iq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
-                   float* const* ff, int r0, int r1) {
-    iq256_gu_rows_v(iq256_variant(), type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
+                   float* const* ff, int r0, int r1, const Iq4PackedBlock* const* prepacked) {
+    iq256_gu_rows_v(iq256_variant(), type, blob, gu_row, up_off, n, act, nt, ff, r0, r1, prepacked);
 }
 
 void iq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
-                int r0, int r1) {
-    iq256_rows_v(iq256_variant(), type, w, row_bytes, n, act, nt, out, r0, r1);
+                int r0, int r1, const Iq4PackedBlock* const* prepacked) {
+    iq256_rows_v(iq256_variant(), type, w, row_bytes, n, act, nt, out, r0, r1, prepacked);
 }
 
 bool iq256x_supported(int type) noexcept { return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23 || type == 29; }
 
 void iq256x_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
-                    float* const* ff, int r0, int r1) {
+                    float* const* ff, int r0, int r1, const Iq4PackedBlock* const* prepacked) {
     const int variant = iq256_variant();
     const bool g = (variant & kIq256Gather) != 0;
 #if STRATA_AVXVNNI
     if (variant & kIq256Vnni) {
-        if (g) vnni::gu_type<true, true>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1);
-        else vnni::gu_type<false, true>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1);
+        if (g) vnni::gu_type<true, true>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1, prepacked);
+        else vnni::gu_type<false, true>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1, prepacked);
         return;
     }
 #endif
-    if (g) plain::gu_type<true, true>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1);
-    else plain::gu_type<false, true>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1);
+    if (g) plain::gu_type<true, true>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1, prepacked);
+    else plain::gu_type<false, true>(type, nt, blob, gu_row, up_off, n, act, ff, r0, r1, prepacked);
 }
 
 void iq256x_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
-                 int r0, int r1) {
+                 int r0, int r1, const Iq4PackedBlock* const* prepacked) {
     const int variant = iq256_variant();
     const bool g = (variant & kIq256Gather) != 0;
 #if STRATA_AVXVNNI
     if (variant & kIq256Vnni) {
-        if (g) vnni::dot_type<true, true>(type, nt, w, row_bytes, n, act, out, r0, r1);
-        else vnni::dot_type<false, true>(type, nt, w, row_bytes, n, act, out, r0, r1);
+        if (g) vnni::dot_type<true, true>(type, nt, w, row_bytes, n, act, out, r0, r1, prepacked);
+        else vnni::dot_type<false, true>(type, nt, w, row_bytes, n, act, out, r0, r1, prepacked);
         return;
     }
 #endif
-    if (g) plain::dot_type<true, true>(type, nt, w, row_bytes, n, act, out, r0, r1);
-    else plain::dot_type<false, true>(type, nt, w, row_bytes, n, act, out, r0, r1);
+    if (g) plain::dot_type<true, true>(type, nt, w, row_bytes, n, act, out, r0, r1, prepacked);
+    else plain::dot_type<false, true>(type, nt, w, row_bytes, n, act, out, r0, r1, prepacked);
 }
 
 void iq4nl256_down_rows_v(int variant, const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,

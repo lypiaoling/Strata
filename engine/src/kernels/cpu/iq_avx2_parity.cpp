@@ -22,6 +22,7 @@
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/quant/dot.hpp"
+#include "strata/quant/iq4_xs_avx2.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #include "strata/quant/strata-quant-common.h"
@@ -55,6 +56,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
@@ -354,8 +356,8 @@ int check_iq4_xs_tiles() {
             fp[t] = &ff[t * rows];
             float* rg = &ref_g[t * rows];
             float* rf = &ref_ff[t * rows];
-            dot_rows(type, blob.data(), row_bytes, (int) kH, act + t, 1, &rg, 0, rows);
-            gu_rows(type, blob.data(), row_bytes, up_off, (int) kH, act + t, 1, &rf, 0, rows);
+            dot_rows(type, blob.data(), row_bytes, (int) kH, act + t, 1, &rg, 0, rows, nullptr);
+            gu_rows(type, blob.data(), row_bytes, up_off, (int) kH, act + t, 1, &rf, 0, rows, nullptr);
 #if defined(STRATA_OWN_CPU_QUANT) || !defined(STRATA_TEST_GGML_WITHOUT_AVX2)
             if (!exact) continue;
             for (int r = 0; r < rows; ++r) {
@@ -381,8 +383,8 @@ int check_iq4_xs_tiles() {
         for (int nt : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17, 31, 32, 63, 64}) {
             std::fill_n(g.data(), nt * rows, std::numeric_limits<float>::quiet_NaN());
             std::fill_n(ff.data(), nt * rows, std::numeric_limits<float>::quiet_NaN());
-            dot_rows(type, blob.data(), row_bytes, (int) kH, act, nt, gp, 0, rows);
-            gu_rows(type, blob.data(), row_bytes, up_off, (int) kH, act, nt, fp, 0, rows);
+            dot_rows(type, blob.data(), row_bytes, (int) kH, act, nt, gp, 0, rows, nullptr);
+            gu_rows(type, blob.data(), row_bytes, up_off, (int) kH, act, nt, fp, 0, rows, nullptr);
             const size_t differ = rows_differ(g.data(), ref_g.data(), nt * rows) + rows_differ(ff.data(), ref_ff.data(), nt * rows);
             if (differ) std::printf("  IQ4_XS EX=%d nt=%d: %zu row outputs differ bitwise\n", exact, nt, differ);
             tile_diffs += differ;
@@ -393,6 +395,156 @@ int check_iq4_xs_tiles() {
     }
     return failures;
 }
+
+#if !defined(STRATA_IQ_PARITY_DISPATCH_ONLY) && (defined(__x86_64__) || defined(_M_X64))
+int check_iq4_xs_prepacked() {
+    constexpr int type = GGML_TYPE_IQ4_XS, nt_max = 64, nt_src = 41;
+    auto guard = [](int width, size_t tail = 0) { return cpu::native_iq4_prepack_enabled(type, width, tail); };
+    auto env = [](const char* key, const char* value) {
+#if defined(_WIN32)
+        return _putenv_s(key, value ? value : "") == 0;
+#else
+        return (value ? setenv(key, value, 1) : unsetenv(key)) == 0;
+#endif
+    };
+    const char* const keys[] = {"STRATA_IQ4_PREPACK", "STRATA_NO_IQ256", "STRATA_NO_AVX512"};
+    std::optional<std::string> saved[3];
+    for (int i = 0; i < 3; ++i) if (const char* v = std::getenv(keys[i])) saved[i] = v;
+    bool guards_ok = env(keys[0], "1") && env(keys[1], nullptr) && env(keys[2], nullptr);
+    guards_ok &= guard(256) == !cpu::cpu_vnni_ok();
+    guards_ok &= env(keys[2], "1") && guard(256) && guard(2048) && guard(2560);
+    guards_ok &= !guard(0) && !guard(-256) && !guard(640) && !guard(256, 1) &&
+                 !cpu::native_iq4_prepack_enabled(GGML_TYPE_IQ4_NL, 256, 0);
+    guards_ok &= env(keys[1], "1") && !guard(256);
+    guards_ok &= env(keys[1], nullptr) && env(keys[0], "0") && !guard(256);
+    for (int i = 0; i < 3; ++i) guards_ok &= env(keys[i], saved[i] ? saved[i]->c_str() : nullptr);
+    if (!guards_ok) {
+        std::fprintf(stderr, "  IQ4_XS prepack eligibility guard failed\n");
+        return 1;
+    }
+
+    using Block = cpu::Iq4PackedBlock;
+    size_t mismatches = 0, floats = 0, ignored_packs = 0;
+    uint64_t seed = 0x1a4a2100ull;
+    for (const int n : {2048, 2560, 256}) {
+        const int ff = n == 256 ? 256 : n / 4;
+        cpu::NativeFmt f;
+        std::string err;
+        // 640 is not divisible by 256, so that shape uses IQ4_NL down.
+        const int down_type = ff % QK_K == 0 ? type : GGML_TYPE_IQ4_NL;
+        if (!cpu::native_fmt(type, down_type, n, ff, f, err)) {
+            std::fprintf(stderr, "  IQ4_XS prepack N=%d FF=%d: %s\n", n, ff, err.c_str());
+            return 1;
+        }
+        std::vector<uint8_t> storage(f.bytes + 1);
+        uint8_t* blob = storage.data() + 1;
+        fill_blob(blob, f, seed);
+        for (const int width : {n, ff}) {
+            const bool gu = width == n;
+            // The equal-width case tests both projections with these same activations.
+            if (!gu && down_type != type) continue;
+            const int nb = width / QK_K;
+            std::vector<block_q8_K> raw(nt_src * nb);
+            std::vector<std::vector<Block>> packs(nt_src, std::vector<Block>(nb));
+            const std::vector<Block> zeros(nb);
+            for (int t = 0; t < nt_src; ++t) {
+                for (int i = 0; i < nb; ++i) {
+                    auto& block = raw[t * nb + i];
+                    block.d = (float)((int)(mix(seed) >> 48) - 32768) * 3e-7f;
+                    for (int j = 0; j < QK_K; ++j) {
+                        const int pattern = (t + i) % 4;
+                        block.qs[j] = pattern == 3 ? (int)(mix(seed) >> 56) - 128 :
+                                      (pattern == 0 || (pattern == 2 && j % 2 == 0) ? -128 : 127);
+                        block.bsums[j / 16] += block.qs[j];
+                    }
+                }
+                cpu::iq4_pack_q8k_avx2(width, &raw[t * nb], packs[t].data());
+            }
+            const void* acts[nt_max];
+            const Block* prepacked[nt_max];
+            for (int t = 0; t < nt_max; ++t) {
+                const int src = (37 * t + 13) % nt_src;
+                acts[t] = &raw[src * nb];
+                prepacked[t] = packs[src].data();
+            }
+            constexpr int rows = 23, r0 = 3, r1 = 20;
+            std::vector<float> ref(nt_max * rows), got(nt_max * rows);
+            float* rp[nt_max];
+            float* gp[nt_max];
+            for (int t = 0; t < nt_max; ++t) {
+                rp[t] = ref.data() + t * rows;
+                gp[t] = got.data() + t * rows;
+            }
+            for (const int nt : {1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 17, 32, 33, 64}) {
+                auto compare = [&](auto run, bool check_consumption = false) {
+                    const float canary = std::numeric_limits<float>::quiet_NaN();
+                    std::fill_n(ref.data(), nt * rows, canary);
+                    std::fill_n(got.data(), nt * rows, canary);
+                    run(rp, nullptr);
+                    run(gp, prepacked);
+                    for (int t = 0; t < nt; ++t) {
+                        for (int r = r0; r < r1; ++r)
+                            mismatches += !std::isfinite(gp[t][r]) ||
+                                          std::memcmp(gp[t] + r, rp[t] + r, sizeof(float)) != 0;
+                        mismatches += rows_differ(gp[t], rp[t], r0) + rows_differ(gp[t] + r1, rp[t] + r1, rows - r1);
+                    }
+                    floats += nt * (r1 - r0);
+                    if (check_consumption && n == 256 && (nt == 1 || nt == 2 || nt == 4 || nt == 33)) {
+                        // Keep the original Q8_K row and replace its packed bytes only.
+                        const Block* original = prepacked[0];
+                        prepacked[0] = zeros.data();
+                        run(gp, prepacked);
+                        ignored_packs += rows_differ(gp[0] + r0, rp[0] + r0, r1 - r0) == 0;
+                        prepacked[0] = original;
+                    }
+                };
+                if (gu) {
+                    for (auto run : {cpu::iq256_gu_rows, cpu::iq256x_gu_rows})
+                        compare([&](auto out, auto p) {
+                            run(type, blob, f.gu_row, f.up_off, width, acts, nt, out, r0, r1, p);
+                        }, true);
+                    for (auto run : {cpu::native_gu_rows, cpu::native_gu_rows_invariant})
+                        compare([&](auto out, auto p) { run(f, blob, acts, nt, out, r0, r1, p); });
+                }
+                if (!gu || n == ff) {
+                    for (auto run : {cpu::iq256_rows, cpu::iq256x_rows})
+                        compare([&](auto out, auto p) {
+                            run(type, blob + f.down_off, f.d_row, width, acts, nt, out, r0, r1, p);
+                        }, true);
+                    for (auto run : {cpu::native_down_rows, cpu::native_down_rows_invariant})
+                        compare([&](auto out, auto p) { run(f, blob, acts, nt, out, r0, r1, p); });
+                }
+            }
+#if defined(STRATA_OWN_CPU_QUANT)
+            if (gu) {
+                const auto x4 = strata::quant::avx2::prepare_iq4_xs(width, acts, 1, true, prepacked);
+                float row4[4], single[4];
+                const uint8_t* g = blob + r0 * f.gu_row;
+                x4.x4(width, row4, g, f.gu_row, x4.acts[0]);
+                const auto paired = x4.gu(width, g, g + f.up_off, x4.acts[0]);
+                const Block* original = prepacked[0];
+                prepacked[0] = zeros.data();
+                const auto zero = strata::quant::avx2::prepare_iq4_xs(width, acts, 1, false, prepacked);
+                const auto zero_pair = zero.gu(width, g, g + f.up_off, zero.acts[0]);
+                ignored_packs += rows_differ(&paired.gate, &zero_pair.gate, 1) == 0 &&
+                                 rows_differ(&paired.up, &zero_pair.up, 1) == 0;
+                prepacked[0] = original;
+                const auto local = strata::quant::avx2::prepare_iq4_xs(width, acts, 1, false);
+                for (int r = 0; r < 4; ++r) local.dot(width, single + r, g + r * f.gu_row, local.acts[0]);
+                const auto expected = local.gu(width, g, g + f.up_off, local.acts[0]);
+                mismatches += rows_differ(row4, single, 4) + rows_differ(&paired.gate, &expected.gate, 1) +
+                              rows_differ(&paired.up, &expected.up, 1);
+                floats += 6;
+            }
+#endif
+            if (n == ff) break;
+        }
+    }
+    std::printf("  IQ4_XS prepacked: %zu float comparisons, %zu bitwise mismatches, %zu ignored packs; eligibility guards passed\n",
+                floats, mismatches, ignored_packs);
+    return mismatches != 0 || ignored_packs != 0;
+}
+#endif
 
 int check_down(int d_type) {
     cpu::NativeFmt f;
@@ -667,7 +819,11 @@ int main(int argc, char** argv) {
                 env("STRATA_IQ256_GATHER"), env("STRATA_NO_AVXVNNI"), env("STRATA_IQ_MT_MIN"), env("STRATA_IQ_PREFETCH"));
     if (!cpu::cpu_avx2_ok()) {
         std::printf("iq_avx2_parity: no AVX2 here, nothing to check (the engine takes ggml-cpu's dot)\n");
+#if !defined(STRATA_IQ_PARITY_DISPATCH_ONLY)
+        return cpu::native_iq4_prepack_enabled(GGML_TYPE_IQ4_XS, 256, 0) ? 1 : 0;
+#else
         return 0;
+#endif
     }
 #if !defined(STRATA_IQ_PARITY_DISPATCH_ONLY)
     std::printf("  variants this CPU runs: %s; this thread's: %s\n",
@@ -677,6 +833,9 @@ int main(int argc, char** argv) {
     int failures = 0;
     for (int type : {16, 17, 22, 18, 21, 23}) failures += check_gate_up(type);
     failures += check_iq4_xs_tiles();
+#if !defined(STRATA_IQ_PARITY_DISPATCH_ONLY) && (defined(__x86_64__) || defined(_M_X64))
+    failures += check_iq4_xs_prepacked();
+#endif
     for (int type : {20, 42}) failures += check_down(type);
 #if !defined(STRATA_IQ_PARITY_DISPATCH_ONLY)
     for (int type : {16, 17, 22, 18, 21, 23}) failures += check_engine_width(type);

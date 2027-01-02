@@ -5,6 +5,7 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/numa_pool.hpp"
 #include "strata/kernels/cpu/cgroup_cpu.hpp"
+#include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
 
 #include <algorithm>
@@ -1526,6 +1527,79 @@ void ExpertPool::wait_done(int n) {
     }
 }
 
+void ExpertPool::prepare_native_iq4(int nb) {
+    const NativeFmt& f = *nfmt_;
+    gu_iq4_on_ = native_iq4_prepack_enabled(f.gu_type, f.n_embd, f.tail_off);
+    dn_iq4_on_ = native_iq4_prepack_enabled(f.d_type, f.n_ff, f.tail_off);
+    dn_iq4_nb_ = dn_iq4_on_ ? (int)(f.n_ff / 256) : 0;
+    if (!gu_iq4_on_ && !dn_iq4_on_) return;
+
+    gu_iq4_keys_.clear();
+    gu_iq4_idx_.clear();
+    auto gu_eligible = [&](const ExpertJobMulti& job) {
+        const NativeFmt& fmt = job.fmt ? *job.fmt : f;
+        return gu_iq4_on_ && fmt.gu_type == f.gu_type && fmt.gu_act == f.gu_act &&
+               fmt.n_embd == f.n_embd && fmt.tail_off == 0;
+    };
+    for (int e = 0; e < nb; ++e) {
+        const auto& job = mjobs_[e];
+        const NativeFmt& fmt = job.fmt ? *job.fmt : f;
+        auto& sb = split_multi_[(size_t)e];
+        const bool dn = dn_iq4_on_ && fmt.d_type == f.d_type && fmt.d_act == f.d_act &&
+                        fmt.n_ff == f.n_ff && fmt.tail_off == 0;
+        sb.dn_iq4.resize(dn ? (size_t)job.nt * dn_iq4_nb_ : 0);
+        sb.gu_iq4[0] = nullptr;
+        if (!gu_eligible(job)) continue;
+        for (int t = 0; t < job.nt; ++t) {
+            const void* act = job.nact[t];
+            if (gu_iq4_idx_.try_emplace(act, gu_iq4_keys_.size()).second) gu_iq4_keys_.push_back(act);
+        }
+    }
+
+#if defined(STRATA_NATIVE_EXPERTS) && (defined(__x86_64__) || defined(_M_X64))
+    if (gu_iq4_keys_.empty()) return;
+    const int n = (int)f.n_embd;
+    const int nblocks = n / 256;
+    const size_t blocks = gu_iq4_keys_.size() * nblocks;
+    if (gu_iq4_buf_.size() < blocks) gu_iq4_buf_.resize(blocks);
+    for (int e = 0; e < nb; ++e) {
+        const auto& job = mjobs_[e];
+        if (!gu_eligible(job)) continue;
+        auto& sb = split_multi_[(size_t)e];
+        for (int t = 0; t < job.nt; ++t)
+            sb.gu_iq4[t] = gu_iq4_buf_.data() + gu_iq4_idx_.at(job.nact[t]) * nblocks;
+    }
+    auto pack = [](void* p, int i) {
+        auto& pool = *static_cast<ExpertPool*>(p);
+        const int width = (int)pool.nfmt_->n_embd;
+        iq4_pack_q8k_avx2(width, pool.gu_iq4_keys_[(size_t)i],
+                          pool.gu_iq4_buf_.data() + (size_t)i * (width / 256));
+    };
+    const int unique = (int)gu_iq4_keys_.size();
+    if (unique >= 64) run_range(unique, pack, this);
+    else for (int i = 0; i < unique; ++i) pack(this, i);
+#endif
+}
+
+void ExpertPool::pack_native_down_iq4(int e) {
+#if defined(STRATA_NATIVE_EXPERTS) && (defined(__x86_64__) || defined(_M_X64))
+    auto& sb = split_multi_[(size_t)e];
+    if (!sb.dn_iq4.empty())
+        for (int t = 0; t < mjobs_[e].nt; ++t)
+            iq4_pack_q8k_avx2(dn_iq4_nb_ * 256, sb.hq[t], sb.dn_iq4.data() + (size_t)t * dn_iq4_nb_);
+#else
+    (void)e;
+#endif
+}
+
+const Iq4PackedBlock* const* ExpertPool::native_down_iq4_views(int e, const Iq4PackedBlock** views) const {
+    if (!dn_iq4_on_) return nullptr;
+    const auto& packs = split_multi_[(size_t)e].dn_iq4;
+    if (packs.empty()) return nullptr;
+    for (int t = 0; t < mjobs_[e].nt; ++t) views[t] = packs.data() + (size_t)t * dn_iq4_nb_;
+    return views;
+}
+
 void ExpertPool::native_rows(int e, int r0, int r1, bool gu) {
     // the native row phases' work for expert `e` of the batch, rows [r0, r1) of its gate/up (mode 5) or down (mode 6)
     SplitBufMulti& sb = split_multi_[(size_t) e];
@@ -1567,10 +1641,11 @@ void ExpertPool::native_rows(int e, int r0, int r1, bool gu) {
     } else if (gu) {
         float* ff[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
+        const auto* packed = gu_iq4_on_ && sb.gu_iq4[0] ? sb.gu_iq4 : nullptr;
         if (narithmetic_ == NativeArithmetic::WindowInvariant)
-            native_gu_rows_invariant(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
+            native_gu_rows_invariant(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1, packed);
         else
-            native_gu_rows(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
+            native_gu_rows(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1, packed);
     } else if (q2_native_kernels(nfmt->d_type)) {
         // Q2_0 down (most IQ layers): the AVX-512 kernel, ggml-cpu has only a scalar one on x86
         const ActQ* a2[MAXT];
@@ -1580,10 +1655,12 @@ void ExpertPool::native_rows(int e, int r0, int r1, bool gu) {
     } else {
         const void* hq[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
+        const Iq4PackedBlock* views[MAXT];
+        const auto* packed = native_down_iq4_views(e, views);
         if (narithmetic_ == NativeArithmetic::WindowInvariant)
-            native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+            native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1, packed);
         else
-            native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+            native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1, packed);
     }
 }
 
@@ -1723,6 +1800,7 @@ void ExpertPool::dep_task(int i) {
         const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
         float* ff[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
+        const auto* packed = gu_iq4_on_ && sb.gu_iq4[0] ? sb.gu_iq4 : nullptr;
 #if defined(STRATA_HAVE_Q4S)
         if (nfmt->gu_type == strata::core::kNativeTypeQ4s) {
             strata::core::Q4sBlobHeader hdr_copy{};
@@ -1737,14 +1815,15 @@ void ExpertPool::dep_task(int i) {
         } else
 #endif
         if (narithmetic_ == NativeArithmetic::WindowInvariant)
-            native_gu_rows_invariant(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
+            native_gu_rows_invariant(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1, packed);
         else
-            native_gu_rows(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
+            native_gu_rows(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1, packed);
         // The thread completing this expert's last gate/up task quantizes sb.ff -> sb.hq immediately while
         // sb.ff is still warm in cache, overlapping quantization with other experts' gate/up tasks and
         // eliminating the multi-thread CAS/spin stall on down-task entry.
         if (dep_[(size_t) e].gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             for (int t = 0; t < mjobs_[e].nt; ++t) native_quant_h(f, sb.ff[t], sb.hq[t]);
+            if (dn_iq4_on_) pack_native_down_iq4(e);
             dep_[(size_t) e].quant.store(2, std::memory_order_release);
         }
         return;
@@ -1753,12 +1832,15 @@ void ExpertPool::dep_task(int i) {
     const int e = j / dep_k_dn_, p = j % dep_k_dn_;
     DepExpert& d = dep_[(size_t) e];
     SplitBufMulti& sb = split_multi_[(size_t) e];
-    while (d.quant.load(std::memory_order_acquire) != 2) strata_cpu_pause();   // final gate/up task quantizes and releases quant=2
+    // quant=2 publishes both the down activations and any shared packed blocks.
+    while (d.quant.load(std::memory_order_acquire) != 2) strata_cpu_pause();
     const int h = (int) f.n_embd;
     const int r0 = split4(h, p, dep_k_dn_), r1 = split4(h, p + 1, dep_k_dn_);
     const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
     const void* hq[MAXT];
     for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
+    const Iq4PackedBlock* views[MAXT];
+    const auto* packed = native_down_iq4_views(e, views);
 #if defined(STRATA_HAVE_Q4S)
     if (nfmt->d_type == strata::core::kNativeTypeQ4s) {
         strata::core::Q4sBlobHeader hdr_copy{};
@@ -1773,9 +1855,9 @@ void ExpertPool::dep_task(int i) {
     } else
 #endif
     if (narithmetic_ == NativeArithmetic::WindowInvariant)
-        native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+        native_down_rows_invariant(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1, packed);
     else
-        native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1);
+        native_down_rows(*nfmt, mjobs_[e].blob, hq, mjobs_[e].nt, mjobs_[e].out, r0, r1, packed);
 }
 
 void ExpertPool::run_range(int n_tasks, void (*fn)(void*, int), void* ctx) {
@@ -1894,6 +1976,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         mjobs_ = jobs + b0;
         nfmt_ = &f;
         narithmetic_ = arithmetic;
+        prepare_native_iq4(nb);
         if (dep_on_ && !static_slices_ && numa_n_ == 0 && n_ > 1 && !q2_native_kernels(f.gu_type) && !q2_native_kernels(f.d_type)) {
             // BW-G (STRATA_POOL_DEP=1): the whole layer call as one batch, no barrier between the phases (DepExpert, pool.hpp)
             const int per_phase = phase_tasks((int64_t) nb * f.n_ff);
@@ -1916,10 +1999,12 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         const auto a = std::chrono::steady_clock::now();
         run_phase(5, mtasks_, static_slices_);
         const auto b = std::chrono::steady_clock::now();
-        for (int e = 0; e < nb; ++e)
+        for (int e = 0; e < nb; ++e) {
             for (int t = 0; t < mjobs_[e].nt; ++t)
                 if (q2_native_kernels(f.d_type)) act_quant_any(split_multi_[(size_t) e].ff[t], FF, split_multi_[(size_t) e].a2[t]);
                 else native_quant_h(f, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);
+            if (dn_iq4_on_) pack_native_down_iq4(e);
+        }
         const auto c = std::chrono::steady_clock::now();
         mrows_ = (int64_t) nb * f.n_embd;
         mtasks_ = static_slices_ ? n_ : numa_n_ > 0 ? numa_plan_phase((int) f.n_embd, nb) : phase_tasks(mrows_);

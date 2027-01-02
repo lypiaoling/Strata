@@ -504,14 +504,15 @@ void act_quant_any(const float* x, int n, ActQ& a) {
 #if !defined(STRATA_NATIVE_EXPERTS)
 // Without ggml-cpu no native pack loads (expert_layout_load refuses), so these are never reached.
 bool native_experts_available() noexcept { return false; }
+bool native_iq4_prepack_enabled(int, int64_t, size_t) noexcept { return false; }
 bool native_fmt(int, int, int64_t, int64_t, NativeFmt&, std::string& err) { err = "built without native experts"; return false; }
 void native_quant_act(const NativeFmt&, const float*, void*) { std::abort(); }
 void native_quant_h(const NativeFmt&, const float*, void*) { std::abort(); }
 int native_gu_mt_min(int) { return 2; }
-void native_gu_rows(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int) { std::abort(); }
-void native_down_rows(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int) { std::abort(); }
-void native_gu_rows_invariant(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int) { std::abort(); }
-void native_down_rows_invariant(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int) { std::abort(); }
+void native_gu_rows(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int, const Iq4PackedBlock* const*) { std::abort(); }
+void native_down_rows(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int, const Iq4PackedBlock* const*) { std::abort(); }
+void native_gu_rows_invariant(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int, const Iq4PackedBlock* const*) { std::abort(); }
+void native_down_rows_invariant(const NativeFmt&, const uint8_t*, const void* const*, int, float* const*, int, int, const Iq4PackedBlock* const*) { std::abort(); }
 #if defined(STRATA_HAVE_Q4S)
 void q4s_gu_rows(const NativeFmt&, const strata::core::Q4sBlobHeader&, const uint8_t*, const void* const*, int, float* const*, int, int) { std::abort(); }
 void q4s_down_rows(const NativeFmt&, const strata::core::Q4sBlobHeader&, const uint8_t*, const void* const*, int, float* const*, int, int) { std::abort(); }

@@ -8,7 +8,18 @@
 #include <cstddef>
 #include <cstdint>
 
+namespace strata::quant::avx2 {
+struct Iq4PackedBlock;
+}
+
 namespace strata::kernels::cpu {
+
+using strata::quant::avx2::Iq4PackedBlock;
+
+#if defined(__x86_64__) || defined(_M_X64)
+/// Pack one Q8_K activation into n/256 blocks. The caller checks cpu_avx2_ok().
+void iq4_pack_q8k_avx2(int n, const void* act, Iq4PackedBlock* dst);
+#endif
 
 bool iq256_supported(int ggml_type) noexcept;
 /// Bit-identical to ggml's singleton gate/up for IQ2_XXS, IQ2_XS, IQ3_XXS and IQ3_S.
@@ -16,21 +27,23 @@ bool iq256_supported(int ggml_type) noexcept;
 void iq256_gu_rows_exact_one(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
                              const void* act, float* ff, int r0, int r1);
 
+// For IQ4_XS, a non-null prepacked array supplies n/256 blocks per token in act order.
+// The original Q8_K activations still supply the scales.
 /// ff[t][r] = silu(gate_r . a[t]) * (up_r . a[t]), rows [r0, r1); gate rows at blob, up rows at blob + up_off.
 void iq256_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
-                   int nt, float* const* ff, int r0, int r1);
+                   int nt, float* const* ff, int r0, int r1, const Iq4PackedBlock* const* prepacked = nullptr);
 /// out[t][r] = w_r . a[t], rows [r0, r1).
 void iq256_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
-                float* const* out, int r0, int r1);
+                float* const* out, int r0, int r1, const Iq4PackedBlock* const* prepacked = nullptr);
 
 /// The DeepSeek-V4.1 CPU lane's rows (src/dsv41/ds4_gg_cpu.cpp).  The same loops as iq256_rows / iq256_gu_rows with ggml's float
 /// order, so a token's dot is ggml-cpu's vec_dot bit for bit at any number of tokens (the main engine's iq256_* are unchanged),
 /// and IQ1_M (29), whose ggml dot is single-token.  The caller checks AVX2 support.
 bool iq256x_supported(int ggml_type) noexcept;
 void iq256x_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
-                    int nt, float* const* ff, int r0, int r1);
+                    int nt, float* const* ff, int r0, int r1, const Iq4PackedBlock* const* prepacked = nullptr);
 void iq256x_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
-                 float* const* out, int r0, int r1);
+                 float* const* out, int r0, int r1, const Iq4PackedBlock* const* prepacked = nullptr);
 
 /// The kernels' variants, a mask.  Every variant computes the same bits; they differ in speed from core to core.
 /// kIq256Gather: IQ3_XXS, IQ3_S and IQ2_S read their grid entries with one gather (STRATA_IQ256_GATHER).
@@ -43,9 +56,9 @@ int iq256_variant() noexcept;
 int iq256_variants() noexcept;
 /// iq256_gu_rows / iq256_rows in a given variant (tests and benches; only bits of iq256_variants()).
 void iq256_gu_rows_v(int variant, int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
-                     const void* const* act, int nt, float* const* ff, int r0, int r1);
+                     const void* const* act, int nt, float* const* ff, int r0, int r1, const Iq4PackedBlock* const* prepacked = nullptr);
 void iq256_rows_v(int variant, int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act,
-                  int nt, float* const* out, int r0, int r1);
+                  int nt, float* const* out, int r0, int r1, const Iq4PackedBlock* const* prepacked = nullptr);
 
 /// ggml's quantize_row_q8_K (x86 runs the scalar reference), byte-identical, in AVX-2: n values -> n/256 block_q8_K.
 void q8k_quant_avx2(const float* x, void* y, int64_t n);

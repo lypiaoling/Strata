@@ -44,7 +44,109 @@ static void unset_env(const char* k) {
 #endif
 }
 
+static int check_iq4_prepacked() {
+    if (!cpu::cpu_avx2_ok()) {
+        std::printf("pool IQ4_XS prepack: AVX2 unavailable\n");
+        return 77;
+    }
+    constexpr int n = 256, ff = 256, unique = 64, reps = 20;
+    cpu::NativeFmt f, mixed;
+    std::string err;
+    if (!cpu::native_fmt(GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_XS, n, ff, f, err) ||
+        !cpu::native_fmt(GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_S, n, ff, mixed, err)) {
+        std::fprintf(stderr, "pool IQ4_XS prepack: %s\n", err.c_str());
+        return 1;
+    }
+    std::mt19937 rng(217);
+    auto make_blob = [&](const cpu::NativeFmt& fmt) {
+        std::vector<uint8_t> blob(fmt.bytes);
+        for (auto& b : blob) b = (uint8_t)rng();
+        // There is one block per row, with a finite FP16 scale at the start of each block.
+        const uint16_t scale = 0x1800;
+        for (int r = 0; r < ff; ++r) {
+            std::memcpy(blob.data() + r * fmt.gu_row, &scale, sizeof scale);
+            std::memcpy(blob.data() + fmt.up_off + r * fmt.gu_row, &scale, sizeof scale);
+        }
+        for (int r = 0; r < n; ++r)
+            std::memcpy(blob.data() + fmt.down_off + r * fmt.d_row, &scale, sizeof scale);
+        return blob;
+    };
+    const auto blob = make_blob(f);
+    const auto other = make_blob(mixed);
+    std::vector<std::vector<uint8_t>> act(unique, std::vector<uint8_t>(f.act_bytes));
+    float x[n];
+    enum class Schedule { Dependency, TwoPhase, StaticSlices };
+    int comparisons = 0;
+    for (int workers : {1, 4, 8}) for (auto schedule : {Schedule::Dependency, Schedule::TwoPhase, Schedule::StaticSlices}) {
+        if (workers == 1 && schedule != Schedule::TwoPhase) continue;
+        const bool dep = schedule == Schedule::Dependency;
+        const bool slices = schedule == Schedule::StaticSlices;
+        const char* label = dep ? "mode 7" : slices ? "modes 5/6 static slices" : "modes 5/6";
+        put_env("STRATA_POOL_DEP", dep ? "1" : "0");
+        cpu::ExpertPool pool(workers, false);
+        pool.set_static_slices(slices);
+        if (pool.static_slices() != slices || pool.numa_slices() != 0) return 1;
+        int count = 0;
+        for (bool prefill : {false, true}) {
+            const int experts = prefill ? 12 : 4;
+            std::vector<cpu::ExpertJobMulti> jobs(experts);
+            std::vector<float> out((size_t)experts * cpu::MAXT * n), ref(out.size());
+            int eligible_slots = 0;
+            for (int e = 0; e < experts; ++e) {
+                auto& job = jobs[e];
+                const bool heterogeneous = e % 5 == (prefill ? 0 : 1);
+                job.fmt = heterogeneous ? &mixed : nullptr;
+                job.blob = heterogeneous ? other.data() : blob.data();
+                job.nt = prefill ? cpu::MAXT : e % 3 + 1;
+                for (int t = 0; t < job.nt; ++t) {
+                    const int slot = heterogeneous ? e + t : eligible_slots++;
+                    // 72 compatible refs cover 64 unique pointers in prefill. Decode shares two.
+                    const int src = prefill ? (29 * slot + 17) % unique : slot % 2;
+                    job.nact[t] = act[src].data();
+                    job.out[t] = out.data() + ((size_t)e * cpu::MAXT + t) * n;
+                }
+            }
+            for (const auto arithmetic : {cpu::NativeArithmetic::Default, cpu::NativeArithmetic::WindowInvariant}) {
+                for (int rep = 0; rep < reps; ++rep) {
+                    // Rewrite the same activation addresses on every batch pair.
+                    for (int t = 0; t < (prefill ? unique : 2); ++t) {
+                        for (float& v : x) v = ((int)(rng() % 2001) - 1000) * 0.001f;
+                        cpu::native_quant_act(f, x, act[t].data());
+                    }
+                    for (const char* on : {"0", "1"}) {
+                        put_env("STRATA_IQ4_PREPACK", on);
+                        if (cpu::native_iq4_prepack_enabled(f.gu_type, n, 0) != (on[0] == '1')) {
+                            std::fprintf(stderr, "pool IQ4_XS prepack: switch did not take effect (%s)\n", on);
+                            return 1;
+                        }
+                        std::fill(out.begin(), out.end(), 0.f);
+                        for (const auto& job : jobs) for (int t = 0; t < job.nt; ++t)
+                            std::fill_n(job.out[t], n, std::numeric_limits<float>::quiet_NaN());
+                        pool.run_split_multi_native(f, jobs.data(), experts, arithmetic);
+                        if (on[0] == '0') {
+                            if (!std::all_of(out.begin(), out.end(), [](float v) { return std::isfinite(v); })) return 1;
+                            std::copy(out.begin(), out.end(), ref.begin());
+                        }
+                    }
+                    if (std::memcmp(ref.data(), out.data(), out.size() * sizeof(float)) != 0) {
+                        std::fprintf(stderr, "pool IQ4_XS prepack mismatch: workers=%d schedule=%s prefill=%d "
+                                             "arithmetic=%d round=%d\n", workers, label, prefill, (int)arithmetic, rep);
+                        return 1;
+                    }
+                    ++count;
+                }
+            }
+        }
+        std::printf("pool IQ4_XS prepack: workers=%d, %s, %d full-output memcmp comparisons passed\n",
+                    workers, label, count);
+        comparisons += count;
+    }
+    std::printf("pool IQ4_XS prepack: %d full-output comparisons, 0 bitwise mismatches\n", comparisons);
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--iq4-prepacked") == 0) return check_iq4_prepacked();
     if (argc != 1 && argc != 4) return 2;
     // its activation quantiser is the AVX one at least (act_quant_any): a CPU without AVX (Westmere) would stop on an illegal instruction
     if (!cpu::cpu_avx1_ok()) { std::printf("pool_tasks_test: no AVX on this CPU, skipped\n"); return 0; }

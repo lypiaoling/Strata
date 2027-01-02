@@ -231,7 +231,7 @@ inline __m256i iq4_xs_lanes(const uint8_t* xb, const iq4::Block& aq) {
     iq4::Pair sum = {};
     D2_UNROLL4
     for (int k = 0; k < 4; ++k)
-        iq4::accumulate(sum, iq4::decode(xb, k, table, sc), aq.pair[k]);
+        iq4::accumulate(sum, iq4::decode(xb, k, table, sc), {iq4::load_lo(aq, k), iq4::load_hi(aq, k)});
     return iq4::lanes(sum.lo, sum.hi);
 }
 
@@ -545,15 +545,15 @@ void dot_iq4_xs_q8_K_x4_avx2(int n, float out[4], const void* STRATA_RESTRICT w_
     d2_::iq4_xs_dot<4, false>(n, out, (const uint8_t*)w_base, row_bytes, a);
 }
 
-RowDots prepare_iq4_xs(int n, const void* const* acts, int nt, bool x4) {
-    const int nb = n / QK_K;
-    const iq4::Block* qs = iq4::prepare(acts, nt, nb);
+RowDots prepare_iq4_xs(int n, const void* const* acts, int nt, bool x4,
+                      const Iq4PackedBlock* const* prepacked) {
+    const auto* qs = iq4::prepare(acts, nt, n / QK_K, prepacked);
     static thread_local std::vector<d2_::Iq4Act> views;
     static thread_local std::vector<const void*> inputs;
     views.resize(nt);
     inputs.resize(nt);
     for (int t = 0; t < nt; ++t) {
-        views[t] = {(const uint8_t*)acts[t], qs + (size_t)t * nb};
+        views[t] = {(const uint8_t*)acts[t], qs[t]};
         inputs[t] = &views[t];
     }
     const DotFn one = [](int n, float* s, const void* w, const void* a) {
