@@ -49,7 +49,7 @@ static int check_iq4_prepacked() {
         std::printf("pool IQ4_XS prepack: AVX2 unavailable\n");
         return 77;
     }
-    constexpr int n = 256, ff = 256, unique = 64, reps = 20;
+    constexpr int n = 256, ff = 256, unique = 65, reps = 20;
     cpu::NativeFmt f, mixed;
     std::string err;
     if (!cpu::native_fmt(GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_XS, n, ff, f, err) ||
@@ -100,7 +100,7 @@ static int check_iq4_prepacked() {
                 job.nt = prefill ? cpu::MAXT : e % 3 + 1;
                 for (int t = 0; t < job.nt; ++t) {
                     const int slot = heterogeneous ? e + t : eligible_slots++;
-                    // 72 compatible refs cover 64 unique pointers in prefill. Decode shares two.
+                    // 72 compatible refs cover 65 unique pointers, including a partial pack task. Decode shares two.
                     const int src = prefill ? (29 * slot + 17) % unique : slot % 2;
                     job.nact[t] = act[src].data();
                     job.out[t] = out.data() + ((size_t)e * cpu::MAXT + t) * n;

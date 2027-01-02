@@ -206,7 +206,8 @@ int main(int argc, char** argv) {
                     std::vector<float> g((size_t) NT * FF);
                     float* gp[NT];
                     for (int k = 0; k < NT; ++k) gp[k] = g.data() + k * FF;
-                    (is512 ? cpu::iq512_rows : cpu::iq256_rows)(f.gu_type, blob.data(), f.gu_row, (int) H, a, NT, gp, 0, (int) FF);
+                    if (is512) cpu::iq512_rows(f.gu_type, blob.data(), f.gu_row, (int) H, a, NT, gp, 0, (int) FF);
+                    else cpu::iq256_rows(f.gu_type, blob.data(), f.gu_row, (int) H, a, NT, gp, 0, (int) FF);
                     const double rg = rel(g, gref);
                     std::printf("          %s %s gate rows vs ggml vec_dot: rel %.2e\n",
                                 ggml_type_name((ggml_type) f.gu_type), tag, rg);
@@ -217,11 +218,14 @@ int main(int argc, char** argv) {
                     }
                     float* f1[1] = {ffp[0]};
                     const int it = 50;
-                    const auto gu = is512 ? cpu::iq512_gu_rows : cpu::iq256_gu_rows;
+                    auto gu = [&](int nt, float* const* out) {
+                        if (is512) cpu::iq512_gu_rows(f.gu_type, blob.data(), f.gu_row, f.up_off, (int) H, a, nt, out, 0, (int) FF);
+                        else cpu::iq256_gu_rows(f.gu_type, blob.data(), f.gu_row, f.up_off, (int) H, a, nt, out, 0, (int) FF);
+                    };
                     auto t0 = std::chrono::steady_clock::now();
-                    for (int i = 0; i < it; ++i) gu(f.gu_type, blob.data(), f.gu_row, f.up_off, (int) H, a, 1, f1, 0, (int) FF);
+                    for (int i = 0; i < it; ++i) gu(1, f1);
                     auto t1 = std::chrono::steady_clock::now();
-                    for (int i = 0; i < it; ++i) gu(f.gu_type, blob.data(), f.gu_row, f.up_off, (int) H, a, NT, ffp, 0, (int) FF);
+                    for (int i = 0; i < it; ++i) gu(NT, ffp);
                     auto t2 = std::chrono::steady_clock::now();
                     const double us1 = std::chrono::duration<double, std::micro>(t1 - t0).count() / it;
                     const double usn = std::chrono::duration<double, std::micro>(t2 - t1).count() / it;

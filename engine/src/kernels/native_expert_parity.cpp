@@ -24,6 +24,7 @@
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/cpu/tq_cpu.hpp"
 #include "ggml-cpu.h"
+#ifndef STRATA_NATIVE_PARITY_CPU_ONLY
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -33,10 +34,10 @@
 #include <fstream>
 #include <set>
 #include <sstream>
+#include <cuda_runtime.h>
+#endif
 
 #include "ggml.h"
-
-#include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cctype>
@@ -59,12 +60,17 @@ static double rel(const std::vector<float>& a, const std::vector<float>& b) {
 
 
 namespace {
+#ifdef STRATA_NATIVE_PARITY_CPU_ONLY
+using ParityStream = decltype(nullptr);
+#else
+using ParityStream = cudaStream_t;
+#endif
 constexpr int NT = 3, E = 7;
 int64_t H = 2560, FF = 640;   // Q4KQ_PARITY_EMBD / Q4KQ_PARITY_FF override them in main (Q4-KQ: expert widths 512 and 1024)
 
-// The three ways and the dequantizers for one expert blob; returns the number of failed checks.
+// Compare one expert blob against the float reference and return the number of failed checks.
 int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int seed, const std::string& label,
-               cudaStream_t s) {
+               [[maybe_unused]] ParityStream s) {
     int failures = 0;
     // (a) the float reference
     const auto* tg = ggml_get_type_traits((ggml_type) f.gu_type);
@@ -75,7 +81,9 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
         tg->to_float(blob.data() + f.up_off + r * f.gu_row, U.data() + r * H, H);
     }
     for (int64_t r = 0; r < H; ++r) td->to_float(blob.data() + f.down_off + r * f.d_row, D.data() + r * FF, FF);
+#ifndef STRATA_NATIVE_PARITY_CPU_ONLY
     const std::vector<float> G_raw(G), U_raw(U), D_raw(D);
+#endif
     if (f.tail_off) {   // the blob's scales, as the engine applies them (gate and up as read, down on its output)
         float tail[4];
         std::memcpy(tail, blob.data() + f.tail_off, sizeof tail);
@@ -87,7 +95,7 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<float> x((size_t) NT * H);
     for (auto& v : x) v = nd(rng);
-    std::vector<float> ref((size_t) NT * H), got_c((size_t) NT * H), got_g((size_t) NT * H);
+    std::vector<float> ref((size_t) NT * H), got_c((size_t) NT * H);
     // APR (--hadamard): the folded expert's reference takes H (s * x) and H (s * h), as llama.cpp's graph does
     std::vector<float> xr(x);
     if (f.had_gu) for (int k = 0; k < NT; ++k) cpu::hadamard_rotate(xr.data() + k * H, (int) H, f.had_block, f.gu_signs);
@@ -167,7 +175,8 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
                 std::vector<float> g((size_t) NT * FF);
                 float* gp[NT];
                 for (int k = 0; k < NT; ++k) gp[k] = g.data() + k * FF;
-                (is512 ? cpu::iq512_rows : cpu::iq256_rows)(f.gu_type, blob.data(), f.gu_row, (int) H, a, NT, gp, 0, (int) FF);
+                if (is512) cpu::iq512_rows(f.gu_type, blob.data(), f.gu_row, (int) H, a, NT, gp, 0, (int) FF);
+                else cpu::iq256_rows(f.gu_type, blob.data(), f.gu_row, (int) H, a, NT, gp, 0, (int) FF);
                 const double rg = rel(g, gref);
                 std::printf("          %s %s gate rows vs ggml vec_dot: rel %.2e\n",
                             ggml_type_name((ggml_type) f.gu_type), tag, rg);
@@ -178,11 +187,14 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
                 }
                 float* f1[1] = {ffp[0]};
                 const int it = 50;
-                const auto gu = is512 ? cpu::iq512_gu_rows : cpu::iq256_gu_rows;
+                auto gu = [&](int nt, float* const* out) {
+                    if (is512) cpu::iq512_gu_rows(f.gu_type, blob.data(), f.gu_row, f.up_off, (int) H, a, nt, out, 0, (int) FF);
+                    else cpu::iq256_gu_rows(f.gu_type, blob.data(), f.gu_row, f.up_off, (int) H, a, nt, out, 0, (int) FF);
+                };
                 auto t0 = std::chrono::steady_clock::now();
-                for (int i = 0; i < it; ++i) gu(f.gu_type, blob.data(), f.gu_row, f.up_off, (int) H, a, 1, f1, 0, (int) FF);
+                for (int i = 0; i < it; ++i) gu(1, f1);
                 auto t1 = std::chrono::steady_clock::now();
-                for (int i = 0; i < it; ++i) gu(f.gu_type, blob.data(), f.gu_row, f.up_off, (int) H, a, NT, ffp, 0, (int) FF);
+                for (int i = 0; i < it; ++i) gu(NT, ffp);
                 auto t2 = std::chrono::steady_clock::now();
                 const double us1 = std::chrono::duration<double, std::micro>(t1 - t0).count() / it;
                 const double usn = std::chrono::duration<double, std::micro>(t2 - t1).count() / it;
@@ -370,7 +382,15 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
                         (double) (f.bytes - f.down_off) / usg / 1e3);
         }
     }
+    const double ec = rel(got_c, ref);
+#ifdef STRATA_NATIVE_PARITY_CPU_ONLY
+    const bool ok = ec < 3e-2 && std::isfinite(ec);
+    std::printf("%-9s %-8s/%-7s blob %8zu  cpu rel %.2e  %s\n", label.c_str(),
+                ggml_type_name((ggml_type) f.gu_type), ggml_type_name((ggml_type) f.d_type), f.bytes, ec,
+                ok ? "ok" : "FAIL");
+#else
     // (c) the GPU: one group holding the NT entries
+    std::vector<float> got_g((size_t) NT * H);
     {
         auto L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, H, FF);
         if (f.had_d) { L.had_block = f.had_block; L.d_signs = strata::kernels::hadamard_device_signs(f.d_signs, (int) FF); }
@@ -505,16 +525,18 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
         cudaFree(dblob); cudaFree(dx); cudaFree(dxq); cudaFree(dscr); cudaFree(dout); cudaFree(dptr);
         cudaFree(dstart); cudaFree(dn); cudaFree(ddst); cudaFree(dtok);
     }
-    const double ec = rel(got_c, ref), eg = rel(got_g, ref), ecg = rel(got_c, got_g);
+    const double eg = rel(got_g, ref), ecg = rel(got_c, got_g);
     // Q5_0 down used to sit at 2.1e-2 .. 3.1e-2 (the offset from the original activation sum); with the quantized sum it is as accurate as the rest
     const double gpu_limit = f.d_type == 6 ? 1.8e-2 : 3e-2;
     const bool ok = ec < 3e-2 && eg < gpu_limit && std::isfinite(ec) && std::isfinite(eg);
     std::printf("%-9s %-8s/%-7s blob %8zu  cpu rel %.2e  gpu rel %.2e  cpu-gpu %.2e  %s\n", label.c_str(),
                 ggml_type_name((ggml_type) f.gu_type), ggml_type_name((ggml_type) f.d_type), f.bytes, ec, eg, ecg,
                 ok ? "ok" : "FAIL");
+#endif
     return failures + (ok ? 0 : 1);
 }
 
+#ifndef STRATA_NATIVE_PARITY_CPU_ONLY
 // Decode micro-number (--bench): the verify/decode shape, a top-10 routing of one token per expert.  A pool of 64
 // copies of one blob (about 180 MB at IQ2_XS/Q2_0, past the last-level cache) is walked ten experts at a time, so
 // every call reads cold weights.  Prints microseconds per native_expert_grouped call and the weight GB/s it implies.
@@ -588,6 +610,7 @@ void bench_decode(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, con
     cudaFree(dstart); cudaFree(dn); cudaFree(ddst); cudaFree(dtok);
     cudaEventDestroy(e0); cudaEventDestroy(e1);
 }
+#endif
 
 int type_of(std::string name) {
     for (auto& c : name) c = (char) std::tolower((unsigned char) c);
@@ -632,6 +655,7 @@ std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed) {
     return blob;
 }
 
+#ifndef STRATA_NATIVE_PARITY_CPU_ONLY
 // The Q5_1 min term.  Activations x = d * (q + 0.45) round to q, so each q8_1 block's sum of the ORIGINAL values
 // (`ds.y`, what llama.cpp CUDA multiplies the min by) exceeds d * sum(q) by 0.45 * 32 * d.  The GPU dot must take
 // the quantized sum, as ggml-cpu's vec_dot does: equal to ggml-cpu on the same blocks with s = d * sum(q), and far
@@ -1017,6 +1041,7 @@ int check_embed_256k(cudaStream_t s) {
     cudaFree(d_out);
     return failures;
 }
+#endif
 
 }  // namespace
 
@@ -1028,6 +1053,13 @@ int main(int argc, char** argv) {
     ggml_cpu_init();
     if (const char* e = std::getenv("Q4KQ_PARITY_EMBD")) H = std::atoll(e);
     if (const char* e = std::getenv("Q4KQ_PARITY_FF")) FF = std::atoll(e);
+    const std::string mode = argc >= 2 ? argv[1] : "";
+#ifdef STRATA_NATIVE_PARITY_CPU_ONLY
+    if (argc < 3 || (mode != "--synthetic" && mode != "--synthetic-hadamard")) {
+        std::fprintf(stderr, "usage: native_expert_parity (--synthetic|--synthetic-hadamard) GU/DOWN ...\n");
+        return 2;
+    }
+#else
     if (argc < 2) {
         std::fprintf(stderr, "usage: native_expert_parity <shard.gguf> [layer ...]\n"
                              "       native_expert_parity --synthetic GU/DOWN ...   (ggml type names, e.g. q4_K/q5_1)\n"
@@ -1040,6 +1072,7 @@ int main(int argc, char** argv) {
                              "       native_expert_parity --gguf-ple <model.gguf> [tokens]  (PLE rows via PleTable vs to_float)\n");
         return 2;
     }
+#endif
     // #152's width check tests the opt-in rule (the multi-token kernels from one token on)
     if (std::getenv("STRATA_IQ_MT_MIN") == nullptr) {
 #ifdef _WIN32
@@ -1049,9 +1082,9 @@ int main(int argc, char** argv) {
 #endif
     }
     int failures = 0;
-    cudaStream_t s;
+    ParityStream s = nullptr;
+#ifndef STRATA_NATIVE_PARITY_CPU_ONLY
     cudaStreamCreate(&s);
-    const std::string mode = argv[1];
     if (mode == "--load-check" && argc >= 4) {
         std::printf("load check: pack %s, GGUF %s\n", argv[2], argv[3]);
         failures += check_load(argv[2], argv[3]);
@@ -1065,18 +1098,24 @@ int main(int argc, char** argv) {
         failures += check_bf16_embd(s);
     } else if (mode == "--embed-256k") {
         failures += check_embed_256k(s);
-    } else if (mode == "--synthetic" || mode == "--synthetic-hadamard") {
+    } else
+#endif
+    if (mode == "--synthetic" || mode == "--synthetic-hadamard") {
         // --synthetic-hadamard: the same with the layer Hadamard-folded (APR, prism.hadamard): random signs, block 128
         const bool had = mode == "--synthetic-hadamard";
         static std::vector<float> sx((size_t) H), sh((size_t) FF);
         std::mt19937 srng(5);
         for (auto& v : sx) v = (srng() & 1) ? 1.f : -1.f;
         for (auto& v : sh) v = (srng() & 1) ? 1.f : -1.f;
+#ifndef STRATA_NATIVE_PARITY_CPU_ONLY
         bool bench = false;   // --bench: a decode micro-number per pair, after its checks
         for (int i = 2; i < argc; ++i) bench = bench || std::string(argv[i]) == "--bench";
+#endif
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];
+#ifndef STRATA_NATIVE_PARITY_CPU_ONLY
             if (arg == "--bench") continue;
+#endif
             const size_t slash = arg.find('/');
             const int gu = slash == std::string::npos ? -1 : type_of(arg.substr(0, slash));
             const int dn = slash == std::string::npos ? -1 : type_of(arg.substr(slash + 1));
@@ -1091,12 +1130,18 @@ int main(int argc, char** argv) {
                             "llama.cpp with the trellis types>)\n", arg.c_str());
                 continue;
             }
-            if (gu < 0 || dn < 0 || !cpu::native_fmt(gu, dn, H, FF, f, err) ||
-                !strata::kernels::native_expert_supported(gu, dn, H, FF)) {
-                std::printf("%s: %s\n", arg.c_str(), err.empty() ? "not a pair the GPU expert kernels take" : err.c_str());
+            if (gu < 0 || dn < 0 || !cpu::native_fmt(gu, dn, H, FF, f, err)) {
+                std::printf("%s: %s\n", arg.c_str(), err.empty() ? "invalid expert format pair" : err.c_str());
                 ++failures;
                 continue;
             }
+#ifndef STRATA_NATIVE_PARITY_CPU_ONLY
+            if (!strata::kernels::native_expert_supported(gu, dn, H, FF)) {
+                std::printf("%s: not a pair the GPU expert kernels take\n", arg.c_str());
+                ++failures;
+                continue;
+            }
+#endif
             if (had) {
                 f.had_block = 128;
                 f.had_gu = f.had_d = true;
@@ -1105,9 +1150,13 @@ int main(int argc, char** argv) {
             }
             const std::vector<uint8_t> blob = synthetic_blob(f, i);
             failures += check_blob(f, blob, i, had ? "hadamard" : "synthetic", s);
+#ifndef STRATA_NATIVE_PARITY_CPU_ONLY
             if (bench) bench_decode(f, blob, arg, s);
+#endif
         }
-    } else {
+    }
+#ifndef STRATA_NATIVE_PARITY_CPU_ONLY
+    else {
         const strata::GgufModel model(strata::gguf_split_paths(argv[1]));
         std::vector<int> layers;
         for (int i = 2; i < argc; ++i) layers.push_back(std::atoi(argv[i]));
@@ -1135,6 +1184,7 @@ int main(int argc, char** argv) {
             failures += check_blob(f, blob, l, "layer " + std::to_string(l), s);
         }
     }
+#endif
     std::printf("native_expert_parity: %d failures\n", failures);
     return failures ? 1 : 0;
 }

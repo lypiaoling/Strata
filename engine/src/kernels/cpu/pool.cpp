@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <chrono>
 #include "strata/platform/cpu_relax.hpp"
@@ -1131,6 +1132,10 @@ void ExpertPool::start_workers() {
     scratch_.resize((size_t) n_);
     split_.resize((size_t) kMaxSplit);
     split_multi_.resize((size_t) kMaxSplitMulti);
+#if defined(STRATA_NATIVE_EXPERTS) && (defined(__x86_64__) || defined(_M_X64))
+    gu_iq4_keys_.reserve(kMaxIq4Acts);
+    gu_iq4_slots_.resize(std::bit_ceil(2u * kMaxIq4Acts));
+#endif
     dep_.reset(new DepExpert[(size_t) kMaxSplitMulti]);
     threads_.reserve((size_t) n_);
     const bool pin = pinned_;
@@ -1534,12 +1539,38 @@ void ExpertPool::prepare_native_iq4(int nb) {
     dn_iq4_nb_ = dn_iq4_on_ ? (int)(f.n_ff / 256) : 0;
     if (!gu_iq4_on_ && !dn_iq4_on_) return;
 
+#if defined(STRATA_NATIVE_EXPERTS) && (defined(__x86_64__) || defined(_M_X64))
     gu_iq4_keys_.clear();
-    gu_iq4_idx_.clear();
-    auto gu_eligible = [&](const ExpertJobMulti& job) {
-        const NativeFmt& fmt = job.fmt ? *job.fmt : f;
-        return gu_iq4_on_ && fmt.gu_type == f.gu_type && fmt.gu_act == f.gu_act &&
-               fmt.n_embd == f.n_embd && fmt.tail_off == 0;
+    constexpr size_t linear_limit = 16;
+    bool use_table = false;
+    auto slot_for = [&](const void* act) -> int& {
+        const size_t mask = gu_iq4_slots_.size() - 1;
+        const auto addr = reinterpret_cast<uintptr_t>(act);
+        size_t slot = ((addr >> 4) ^ (addr >> 13)) & mask;
+        while (gu_iq4_slots_[slot] >= 0 && gu_iq4_keys_[(size_t) gu_iq4_slots_[slot]] != act)
+            slot = (slot + 1) & mask;
+        return gu_iq4_slots_[slot];
+    };
+    auto index_for = [&](const void* act) -> uint16_t {
+        const auto next = gu_iq4_keys_.size();
+        if (!use_table) {
+            const auto it = std::find(gu_iq4_keys_.begin(), gu_iq4_keys_.end(), act);
+            if (it != gu_iq4_keys_.end()) return (uint16_t) (it - gu_iq4_keys_.begin());
+            if (next < linear_limit) {
+                gu_iq4_keys_.push_back(act);
+                return (uint16_t) next;
+            }
+            // Keep decode on the linear scan. Only a 17th distinct pointer needs the prefill table.
+            std::fill(gu_iq4_slots_.begin(), gu_iq4_slots_.end(), -1);
+            for (size_t i = 0; i < next; ++i) slot_for(gu_iq4_keys_[i]) = (int) i;
+            use_table = true;
+        }
+        int& slot = slot_for(act);
+        if (slot < 0) {
+            gu_iq4_keys_.push_back(act);
+            slot = (int) next;
+        }
+        return (uint16_t) slot;
     };
     for (int e = 0; e < nb; ++e) {
         const auto& job = mjobs_[e];
@@ -1549,35 +1580,41 @@ void ExpertPool::prepare_native_iq4(int nb) {
                         fmt.n_ff == f.n_ff && fmt.tail_off == 0;
         sb.dn_iq4.resize(dn ? (size_t)job.nt * dn_iq4_nb_ : 0);
         sb.gu_iq4[0] = nullptr;
-        if (!gu_eligible(job)) continue;
-        for (int t = 0; t < job.nt; ++t) {
-            const void* act = job.nact[t];
-            if (gu_iq4_idx_.try_emplace(act, gu_iq4_keys_.size()).second) gu_iq4_keys_.push_back(act);
-        }
+        auto& map = gu_iq4_map_[e];
+        map[0] = kNoIq4Pack;
+        if (gu_iq4_on_ && fmt.gu_type == f.gu_type && fmt.gu_act == f.gu_act &&
+            fmt.n_embd == f.n_embd && fmt.tail_off == 0)
+            for (int t = 0; t < job.nt; ++t) map[t] = index_for(job.nact[t]);
     }
 
-#if defined(STRATA_NATIVE_EXPERTS) && (defined(__x86_64__) || defined(_M_X64))
     if (gu_iq4_keys_.empty()) return;
     const int n = (int)f.n_embd;
     const int nblocks = n / 256;
     const size_t blocks = gu_iq4_keys_.size() * nblocks;
     if (gu_iq4_buf_.size() < blocks) gu_iq4_buf_.resize(blocks);
     for (int e = 0; e < nb; ++e) {
-        const auto& job = mjobs_[e];
-        if (!gu_eligible(job)) continue;
+        const auto& map = gu_iq4_map_[e];
+        if (map[0] == kNoIq4Pack) continue;
         auto& sb = split_multi_[(size_t)e];
-        for (int t = 0; t < job.nt; ++t)
-            sb.gu_iq4[t] = gu_iq4_buf_.data() + gu_iq4_idx_.at(job.nact[t]) * nblocks;
+        for (int t = 0; t < mjobs_[e].nt; ++t)
+            sb.gu_iq4[t] = gu_iq4_buf_.data() + (size_t) map[t] * nblocks;
     }
-    auto pack = [](void* p, int i) {
+    const int unique = (int)gu_iq4_keys_.size();
+    constexpr int tokens_per_task = 8;
+    auto pack = [](void* p, int task) {
         auto& pool = *static_cast<ExpertPool*>(p);
         const int width = (int)pool.nfmt_->n_embd;
-        iq4_pack_q8k_avx2(width, pool.gu_iq4_keys_[(size_t)i],
-                          pool.gu_iq4_buf_.data() + (size_t)i * (width / 256));
+        const int first = task * tokens_per_task;
+        const int last = (std::min)(first + tokens_per_task, (int) pool.gu_iq4_keys_.size());
+        for (int i = first; i < last; ++i)
+            iq4_pack_q8k_avx2(width, pool.gu_iq4_keys_[(size_t)i],
+                              pool.gu_iq4_buf_.data() + (size_t)i * (width / 256));
     };
-    const int unique = (int)gu_iq4_keys_.size();
-    if (unique >= 64) run_range(unique, pack, this);
-    else for (int i = 0; i < unique; ++i) pack(this, i);
+    const int tasks = (unique + tokens_per_task - 1) / tokens_per_task;
+    if (unique >= 64) run_range(tasks, pack, this);
+    else for (int i = 0; i < tasks; ++i) pack(this, i);
+#else
+    (void) nb;
 #endif
 }
 

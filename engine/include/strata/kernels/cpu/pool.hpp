@@ -45,7 +45,6 @@
 #include <mutex>
 #include <string>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
 namespace strata::kernels::cpu {
@@ -438,9 +437,13 @@ private:
     NativeArithmetic narithmetic_ = NativeArithmetic::Default;
     std::vector<SplitBufMulti> split_multi_;
     // Gate/up packs are shared by jobs with the same activation pointer for this batch.
+    static constexpr int kMaxIq4Acts = kMaxSplitMulti * MAXT;
+    static constexpr uint16_t kNoIq4Pack = UINT16_MAX;
+    static_assert(kMaxIq4Acts <= kNoIq4Pack);
     std::vector<Iq4PackedBlock> gu_iq4_buf_;
     std::vector<const void*> gu_iq4_keys_;
-    std::unordered_map<const void*, size_t> gu_iq4_idx_;
+    std::vector<int> gu_iq4_slots_;
+    uint16_t gu_iq4_map_[kMaxSplitMulti][MAXT];
     bool gu_iq4_on_ = false, dn_iq4_on_ = false;
     int dn_iq4_nb_ = 0;
     void prepare_native_iq4(int nb);
