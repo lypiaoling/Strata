@@ -22,6 +22,7 @@ struct Df2Book {
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 __device__ __forceinline__ const uint16_t* selector_row(Df2Book book, int token, int rank) {
+    if (token < 0) return book.base;
     const int i = book.index ? book.index[token] : -1;
     return i >= 0 ? book.hot + (std::size_t) i * rank : book.base + (std::size_t) token * rank;
 }

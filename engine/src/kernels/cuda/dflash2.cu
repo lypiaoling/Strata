@@ -3210,8 +3210,9 @@ __global__ void topk_merge_kernel(const float* cval_, const int32_t* cidx_, cons
                 if (better(wv[w], wi[w], v, ix)) { v = wv[w]; ix = wi[w]; p = wp[w]; }
             win_p = p;
             if (p >= 0) { si[p] = -1; }
-            val[row * kDf2TopK + k] = v;
-            tok[row * kDf2TopK + k] = p >= 0 ? (idx_map ? idx_map[ix] : ix) : 0;
+            const int token = p >= 0 ? (idx_map ? idx_map[ix] : ix) : -1;
+            val[row * kDf2TopK + k] = token >= 0 ? v : -INFINITY;
+            tok[row * kDf2TopK + k] = token >= 0 ? token : 0;
         }
         __syncthreads();
     }

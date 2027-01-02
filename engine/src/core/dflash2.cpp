@@ -189,14 +189,6 @@ static bool df2_head_il_enabled() {
     return enabled;
 }
 
-int64_t Dflash2Drafter::context_limit() {
-    char option_value[32]{};
-    const char* v = strata::core::runtime_option("STRATA_DF2_CTX_ROWS", option_value);
-    if (v && std::strcmp(v, "512") == 0) return 512;
-    if (v && std::strcmp(v, "1024") == 0) return 1024;
-    return 0;
-}
-
 bool Dflash2Drafter::indexed_head_usable(int type, int drafts, int64_t rows) {
 #ifdef STRATA_RTX30_CUDA
     char option_value[32]{};
@@ -401,6 +393,15 @@ void Dflash2Drafter::prof_free() {
 static bool skip_part(const char* what) {
     static const std::string list = [] { const char* e = std::getenv("STRATA_DF2_SKIP"); return std::string(e ? e : ""); }();
     return !list.empty() && list.find(what) != std::string::npos;
+}
+
+int64_t Dflash2Drafter::context_limit() {
+    if (skip_part("head")) return 0;   // Top-k still runs when the head leaves its logits unwritten.
+    char option_value[32]{};
+    const char* v = strata::core::runtime_option("STRATA_DF2_CTX_ROWS", option_value);
+    if (v && std::strcmp(v, "512") == 0) return 512;
+    if (v && std::strcmp(v, "1024") == 0) return 1024;
+    return 0;
 }
 
 void Dflash2Drafter::stamp(const char* name) {
@@ -3306,6 +3307,7 @@ bool Dflash2Drafter::draft_block_overlap_b2_b3(int64_t s2_start, const int32_t* 
     if (!context_wait(err)) return false;
     if (pfx2 == nullptr) { err = "dflash2: invalid overlap prefix"; return false; }
     const OnDevice on_device(device_);
+    if (!ctx_flush(cs_, err)) return false;
     const bool fused_b23 = df2_wide_commit_graph_on();
     if (fused_b23) {
         if (!exec_b2_b3_) {

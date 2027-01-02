@@ -12999,55 +12999,62 @@ int main(int argc, char** argv) {
     df2.enable_indexed_head(df2_indexed_serial);
 #endif
     auto df2_head_bytes = [&]() -> int64_t {
-        if (df2_expect_share) return 0;   // (its logits are in the 48 MiB the callers add)
-        if (strata::core::Dflash2Drafter::head_native()) return (int64_t) 7 * n_vocab * (int64_t) sizeof(float);   // STRATA_DF2_HEAD=native: no pruned copy, the logits of every row
-        if (!df2_solo) return (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab);
-        int64_t bytes = (int64_t) std::min(o.spec, (int) strata::kernels::kVerifyNarrowT) * n_vocab * (int64_t) sizeof(float);
-        if (FILE* f = std::fopen(df2_vocab_path().c_str(), "rb")) {
-            std::fseek(f, 0, SEEK_END);
-            const long size = std::ftell(f);
-            std::fclose(f);
-            if (size >= 4 && size % 4 == 0) {
-#if defined(STRATA_HAVE_DFLASH2) && defined(STRATA_RTX30_CUDA)
-                using Drafter = strata::core::Dflash2Drafter;
-                const int64_t listed_rows = size / 4;
-                bytes += df2.indexed_book_bytes((size_t) listed_rows);
-                if (df2_indexed_serial && listed_rows >= strata::kernels::kDf2TopK && listed_rows <= n_vocab &&
-                    native_head.weights() && (reinterpret_cast<uintptr_t>(native_head.weights()) & 15u) == 0) {
-                    const int64_t indexed_rows = std::min<int64_t>(n_vocab, listed_rows + Drafter::context_limit());
-                    if (Drafter::indexed_head_usable(native_head.type(), Drafter::kDrafts, indexed_rows))
-                        return bytes + indexed_rows * sizeof(int32_t);
-                }
-#endif
-#if defined(STRATA_Q4_LITE)
-                const int64_t n_rows = (int64_t) (size / 4);
-                int64_t est_bytes = n_rows * (int64_t) native_head.row_bytes();
-                bool hq4_active = false;
-#if defined(STRATA_Q4_OPT)
-                const char* hq4 = std::getenv("STRATA_DF2_HEAD_Q4");
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-                const int hq4_default = strata::qwen_defaults_026() ? 0 : 2;
-#else
-                constexpr int hq4_default = 0;
-#endif
-                const int hq4_mode = (hq4 != nullptr && hq4[0] != '\0') ? std::atoi(hq4) : hq4_default;
-                if ((hq4_mode == 1 || hq4_mode == 2) && (g.n_embd % 32) == 0) {
-                    const int64_t q4_rb = (g.n_embd / 32) * 18;
-                    const int64_t eff_rows = (hq4_mode == 2) ? ((n_rows + 15) & ~15ll) : n_rows;
-                    const int64_t q4_bytes = eff_rows * q4_rb;
-                    if (q4_bytes < est_bytes) { est_bytes = q4_bytes; hq4_active = true; }
-                }
-#endif
-                bytes += est_bytes + (int64_t) size;
-                if (!hq4_active && native_head.type() == 14 && strata::kernels::native_q6_k_packed_enabled() && !strata::core::r9700_q4_draft_active())   // the packed copy, as MtpDrafter::bind_bytes (#11214)
-                    bytes += (int64_t) strata::kernels::native_q6_k_packed_bytes((int) g.n_embd, (int) n_rows);
-#else
-                bytes += (int64_t) (size / 4) * (int64_t) native_head.row_bytes() + (int64_t) size;
-                if (native_head.type() == 14 && strata::kernels::native_q6_k_packed_enabled() && !strata::core::r9700_q4_draft_active())   // the packed copy, as MtpDrafter::bind_bytes (#11214)
-                    bytes += (int64_t) strata::kernels::native_q6_k_packed_bytes((int) g.n_embd, (int) (size / 4));
-#endif
+        const bool head_native = strata::core::Dflash2Drafter::head_native();
+        int64_t n_rows = 0;
+        // A resident native head uses no subset unless the drafter cannot read it in place.
+        if (!head_native || df2_first || native_head.is_split()) {
+            if (FILE* f = std::fopen(df2_vocab_path().c_str(), "rb")) {
+                std::fseek(f, 0, SEEK_END);
+                const long size = std::ftell(f);
+                std::fclose(f);
+                if (size >= 4 && size % 4 == 0) n_rows = size / 4;
             }
         }
+        int64_t bytes = 0;
+#if defined(STRATA_HAVE_DFLASH2) && defined(STRATA_RTX30_CUDA)
+        bytes += df2.indexed_book_bytes((size_t) n_rows);
+#endif
+        if (df2_expect_share) return bytes;   // (its logits are in the 48 MiB the callers add)
+        if (head_native) return bytes + (int64_t) 7 * n_vocab * (int64_t) sizeof(float);   // STRATA_DF2_HEAD=native: logits of every row
+        if (!df2_solo) return bytes + (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab);
+        bytes += (int64_t) std::min(o.spec, (int) strata::kernels::kVerifyNarrowT) * n_vocab * (int64_t) sizeof(float);
+        if (n_rows == 0) return bytes;
+#if defined(STRATA_HAVE_DFLASH2) && defined(STRATA_RTX30_CUDA)
+        using Drafter = strata::core::Dflash2Drafter;
+        if (df2_indexed_serial && n_rows >= strata::kernels::kDf2TopK && n_rows <= n_vocab &&
+            native_head.weights() && (reinterpret_cast<uintptr_t>(native_head.weights()) & 15u) == 0) {
+            const int64_t indexed_rows = std::min<int64_t>(n_vocab, n_rows + Drafter::context_limit());
+            if (Drafter::indexed_head_usable(native_head.type(), Drafter::kDrafts, indexed_rows))
+                return bytes + indexed_rows * sizeof(int32_t);
+        }
+#endif
+        const int64_t vocab_bytes = n_rows * sizeof(int32_t);
+#if defined(STRATA_Q4_LITE)
+        int64_t est_bytes = n_rows * (int64_t) native_head.row_bytes();
+        bool hq4_active = false;
+#if defined(STRATA_Q4_OPT)
+        const char* hq4 = std::getenv("STRATA_DF2_HEAD_Q4");
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        const int hq4_default = strata::qwen_defaults_026() ? 0 : 2;
+#else
+        constexpr int hq4_default = 0;
+#endif
+        const int hq4_mode = (hq4 != nullptr && hq4[0] != '\0') ? std::atoi(hq4) : hq4_default;
+        if ((hq4_mode == 1 || hq4_mode == 2) && (g.n_embd % 32) == 0) {
+            const int64_t q4_rb = (g.n_embd / 32) * 18;
+            const int64_t eff_rows = (hq4_mode == 2) ? ((n_rows + 15) & ~15ll) : n_rows;
+            const int64_t q4_bytes = eff_rows * q4_rb;
+            if (q4_bytes < est_bytes) { est_bytes = q4_bytes; hq4_active = true; }
+        }
+#endif
+        bytes += est_bytes + vocab_bytes;
+        if (!hq4_active && native_head.type() == 14 && strata::kernels::native_q6_k_packed_enabled() && !strata::core::r9700_q4_draft_active())   // the packed copy, as MtpDrafter::bind_bytes (#11214)
+            bytes += (int64_t) strata::kernels::native_q6_k_packed_bytes((int) g.n_embd, (int) n_rows);
+#else
+        bytes += n_rows * (int64_t) native_head.row_bytes() + vocab_bytes;
+        if (native_head.type() == 14 && strata::kernels::native_q6_k_packed_enabled() && !strata::core::r9700_q4_draft_active())   // the packed copy, as MtpDrafter::bind_bytes (#11214)
+            bytes += (int64_t) strata::kernels::native_q6_k_packed_bytes((int) g.n_embd, (int) n_rows);
+#endif
         return bytes;
     };
     float* d_logits = nullptr;

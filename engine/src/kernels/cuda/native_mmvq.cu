@@ -39,7 +39,6 @@
 #include "strata/kernels/dense_i8_tc.hpp"
 #include <atomic>
 #include "strata/kernels/dp4a.hpp"
-#define STRATA_Q81_FASTMATH_DIV 1  // Keep the Q8_1 image identical to the fused quantizers.
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -7750,6 +7749,11 @@ void native_mmvq_il_indexed(int ggml_type, const void* weights, const int32_t* r
     validate_pointer(weights);
     if (ncols == 1) x_il = x_q8_1;
     validate_pointer(x_il);
+    if (ncols > 1) {
+        const uintptr_t alignment = ncols == 2 ? 8 : 16;
+        if (reinterpret_cast<uintptr_t>(x_il) % alignment != 0)
+            throw std::invalid_argument("native_mmvq_il_indexed: x_il must be 8-byte aligned for 2 columns or 16-byte aligned for 3-8 columns");
+    }
     validate_pointer(y);
     validate_stream(stream);
     const auto s = static_cast<cudaStream_t>(stream);
