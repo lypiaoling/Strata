@@ -5930,7 +5930,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
             {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
-                if (sh9_[grp].active && !launch_shared_after_sh9()) return false;
+                if (sh9_[grp].active) {
+                    err = "verify: 9th-route shared expert launch declined after skipping shared_expert_multi";
+                    return false;
+                }
 #endif
                 bool ac_ran = false;
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)

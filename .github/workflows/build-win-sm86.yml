@@ -51,11 +51,12 @@ jobs:
           cmake --build build-cpu --target iq_avx2_parity speculative_controller_test rtx30_switch_test q6k_tc_exact_test window_limits_test -j 3
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $testOutput = ctest --test-dir build-cpu --no-tests=error --verbose `
-            -R '^(iq_avx2_parity|speculative_controller_test|rtx30_switch_test|q6k_tc_exact_test|window_limits_test)$'
+            -R '^(iq_avx2_parity|speculative_controller_test|rtx30_switch_test|q6k_tc_exact_test)$'
           $testExit = $LASTEXITCODE
           $testOutput | Write-Host
           if ($testExit -ne 0) { exit $testExit }
           if ($testOutput -match 'no AVX2 here') { throw 'iq_avx2_parity requires an AVX2 runner' }
+          ctest --test-dir build-cpu --no-tests=error --verbose -R '^window_limits_test$'
 
       - name: Set up Python for VRAM fit tests
         uses: actions/setup-python@v5

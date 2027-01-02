@@ -1,5 +1,10 @@
+#pragma once
+
 // One warp pair plans up to 64 routes. The remaining threads publish the input
 // only when at least one route needs the CPU. The id ring survives hit-only layers.
+#if defined(_WIN32) && !defined(NOMINMAX)
+#define NOMINMAX
+#endif
 #include <cuda_runtime.h>
 
 namespace {
@@ -73,6 +78,7 @@ __global__ void plan_and_publish(const int* ids, int n, int k, const int* res, c
 extern "C" void dispatch_resident_rows(const int* ids, int n, int k, const int* res, int ne, const void* base,
                                        const U64* off, long long stride, int* plan, long long cap, void* stream,
                                        const float* x, int nx, float* host_x, int* host_ids, unsigned* seq, unsigned ring) {
+    if (n <= 0 || n > 64 || n > cap || k <= 0 || ne <= 0 || ne > 256) return;
     plan_and_publish<<<1, 256, 0, (cudaStream_t) stream>>>(
         ids, n, k, res, static_cast<const unsigned char*>(base), off, stride, plan, (int) cap,
         x, nx, host_x, host_ids, seq, ne, ring);
@@ -120,12 +126,14 @@ __global__ void copy_nonresident(float4* parts, const float4* host, const int* d
 
 extern "C" void collect_mapped_rows(const int* plan, int cap, const unsigned* done, unsigned step,
                                     float* parts, const float* host, int n, int width, void* stream) {
+    if (n <= 0 || n > cap || width <= 0) return;
     const int* miss = plan + ((6 + 3 * cap) & ~1) + 2 * cap;
     collect_missing<<<n, 256, 0, (cudaStream_t) stream>>>(miss, done, step, parts, host, width);
 }
 
 extern "C" void collect_host_plan(float* parts, const float* host, const int* dst, const int* count,
                                   int rows, int width, void* stream) {
+    if (rows <= 0 || width <= 0 || (width & 3) != 0) return;
     copy_nonresident<<<rows, 128, 0, (cudaStream_t) stream>>>(
         reinterpret_cast<float4*>(parts), reinterpret_cast<const float4*>(host), dst, count, width / 4);
 }
