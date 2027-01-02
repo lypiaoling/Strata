@@ -59,6 +59,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(rtx30_switch_test src/core/rtx30_switch_test.cpp)   # STRATA_RTX30_Q4: off by default, =1 fast, _EXACT=1 exact, guarded strictly on discrete NVIDIA sm_86
   target_include_directories(rtx30_switch_test PRIVATE include)
   add_test(NAME rtx30_switch_test COMMAND rtx30_switch_test)
+  add_executable(expert_source_pcie_nt_sort_test tests/core/expert_source_pcie_nt_sort_test.cpp)
+  target_include_directories(expert_source_pcie_nt_sort_test PRIVATE include src)
+  add_test(NAME expert_source_pcie_nt_sort_default COMMAND ${CMAKE_COMMAND} -E env --unset=STRATA_PCIE_NT_SORT $<TARGET_FILE:expert_source_pcie_nt_sort_test> off)
+  add_test(NAME expert_source_pcie_nt_sort_off COMMAND ${CMAKE_COMMAND} -E env STRATA_PCIE_NT_SORT=0 $<TARGET_FILE:expert_source_pcie_nt_sort_test> off)
+  add_test(NAME expert_source_pcie_nt_sort_on COMMAND ${CMAKE_COMMAND} -E env STRATA_PCIE_NT_SORT=1 $<TARGET_FILE:expert_source_pcie_nt_sort_test> on)
   add_executable(rtx30_firstuse_test src/core/rtx30_firstuse_test.cpp)   # PR 2: sm_86 lazy module loading + headroom + sync GEMM warmup guard
   target_include_directories(rtx30_firstuse_test PRIVATE include)
   add_test(NAME rtx30_firstuse_test COMMAND rtx30_firstuse_test)

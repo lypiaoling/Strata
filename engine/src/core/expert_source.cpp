@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/core/expert_source.hpp"
+#include "expert_source_window.hpp"
 #include "strata/core/reference_placement.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/tail_skip_default.hpp"
@@ -6283,7 +6284,7 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
 }
 
 namespace {
-// the verify window's per-entry tables in `expert_pool_dispatch_multi` (`kind`, `distinct`, `first_of`)
+// the verify window's per-entry tables in `expert_pool_dispatch_multi` (`kind`, `distinct`, `first_of`, `rows`)
 // are fixed arrays of this many entries: a window's rows (kWindowMaxT) of the model's 10 routed experts must fit, and a
 // larger k is refused at run time rather than written past them.  128 for the 8-row window (as it was), 256 for 16.
 constexpr int64_t kMaxWindowEntries = strata::kernels::kWindowMaxT <= 8 ? 128 : (strata::kernels::kWindowMaxT <= 16 ? 256 : (strata::kernels::kWindowMaxT <= 32 ? 512 : (strata::kernels::kWindowMaxT <= 64 ? 1024 : 2048)));
@@ -6369,7 +6370,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     }
     if (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap) {
         int64_t distinct[kMaxWindowEntries], first_of[kMaxWindowEntries];
-        int nd = 0, nmiss = 0;
+        int rows[kMaxWindowEntries];
+        const int nd = detail::group_window_routes(ids, n, distinct, first_of, rows);
+        int nmiss = 0;
+        const size_t lb = (size_t) d.layers * (size_t) d.n_expert;
         // a helper GPU (RemoteExperts) holding the expert computes it in its own VRAM once begin() claims the row: like
         // the peer tier's, such an expert is no miss of this plan and never part of the PCIe share, which would read it
         // over the primary's link instead (2x RX 6900 XT, IQ3_S, --remote-expert-opt with the probed share 0.39: ~4
@@ -6379,16 +6383,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (d.remote[r]->holds(d.layers, e)) return true;
             return false;
         };
-        for (int64_t i = 0; i < n; ++i) {
-            first_of[i] = i;
-            for (int64_t j = 0; j < i; ++j)
-                if (ids[j] == ids[i]) { first_of[i] = first_of[j]; break; }
-            if (first_of[i] == i) {
-                distinct[nd++] = i;
-                const int32_t e = ids[i];
-                if (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
-                    !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e)) ++nmiss;
-            }
+        for (int q = 0; q < nd; ++q) {
+            const int32_t e = ids[distinct[q]];
+            if (e >= 0 && e < d.n_expert && d.host_res[lb + (size_t) e] < 0 &&
+                !(d.peer != nullptr && d.peer->has(d.layers, e)) && !helper_holds(e)) ++nmiss;
         }
         // STRATA_ROUTE_TAIL_SKIP=R (default 7 on CUDA serve, =0 off; changes the output): a missed expert that EVERY token of the window routes
         // only at rank >= R (the smallest weights of the top-10) is neither copied nor computed; its contribution is
@@ -6424,10 +6422,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             std::fprintf(route_dump, "%lld %lld %d %d |", (long long) d.layers, (long long) n_tok, nd, nmiss);
             for (int q = 0; q < nd; ++q) {
                 const int32_t e = ids[distinct[q]];
-                int rows = 0;
-                for (int64_t i = 0; i < n; ++i) rows += first_of[i] == distinct[q];
                 const int res = skip_d[q] ? 2 : (e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) ? 1 : 0;
-                std::fprintf(route_dump, " %d:%d:%d", (int) e, rows, res);
+                std::fprintf(route_dump, " %d:%d:%d", (int) e, rows[distinct[q]], res);
             }
             std::fputc(10, route_dump);
         }
@@ -6443,8 +6439,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         GpuPlanSink& P = *d.plan;
         const uint8_t* dma_src[64];
         int64_t pcie_i0[64];
-        // STRATA_ADAPT_FETCH: the share is the layer's most-routed misses, and the ones the tier would swap in are copied
-        // into a slot as they are fetched (ExpertDispatch::fetch_admit)
+        // STRATA_ADAPT_FETCH: the share can copy eligible misses into a cache slot as they are fetched.
         const bool fetch_on = m > 0 && d.fetch_can(d.layers);
         // Reject incompatible dispatch before publishing any groups to the GPU.
         if (reference && (tail_rank || !pcie_ok || d.pcie_num != 256 || d.pcie_model.on || m != nmiss ||
@@ -6455,20 +6450,12 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             return;
         }
         ReferenceWindow window{P.staging_cap};
-        const float* use = d.usage.empty() ? nullptr : d.usage.data() + (size_t) d.layers * (size_t) d.n_expert;
+        const float* use = d.usage.empty() ? nullptr : d.usage.data() + lb;
         bool pick[kMaxWindowEntries];
         if (fetch_on) {
-            int mq[kMaxWindowEntries], nm = 0;
-            for (int q = 0; q < nd; ++q) {
-                pick[q] = false;
-                const int32_t e = ids[distinct[q]];   // a tail-skipped miss is not fetched
-                // (an unpinned blob cannot be fetched: under STRATA_PIN_BY_NEED a PCIe layer is pinned in part)
-                if (!skip_d[q] && e >= 0 && e < d.n_expert && d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] < 0 &&
-                    d.src->pcie_pinned(d.layers, e))
-                    mq[nm++] = q;
-            }
-            std::stable_sort(mq, mq + nm, [&](int a, int b) { return use[ids[distinct[a]]] > use[ids[distinct[b]]]; });
-            for (int j = 0; j < m && j < nm; ++j) pick[mq[j]] = true;
+            int mq[kMaxWindowEntries];
+            detail::pick_window_pcie_misses(d, reference, m, ids, distinct, nd, rows, skip_d, use, mq, pick,
+                                           [&](int32_t e) { return d.src->pcie_pinned(d.layers, e); });
         }
         void* fs_wait_evs[64];
         int32_t fs_wait_exp[64];
@@ -6566,14 +6553,13 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         if (fetch_on && fetches > 0) {
             // the fetched experts routed enough, most-routed first, each against the next least-routed resident expert
             // of the layer that this pass does not route
-            const size_t lb = (size_t) d.layers * (size_t) d.n_expert;
             if (d.fetch_mark.size() != (size_t) d.n_expert) d.fetch_mark.assign((size_t) d.n_expert, 0);
             for (int64_t i = 0; i < n; ++i)
                 if (ids[i] >= 0 && ids[i] < d.n_expert) d.fetch_mark[(size_t) ids[i]] = 1;
             int cq[64], nc = 0;
             for (int q = 0; q < fetches; ++q) {
                 const int32_t e = ids[pcie_i0[q]];
-                if (use[e] >= d.fetch_min && (d.in_flight.empty() || d.in_flight[lb + (size_t) e] == 0)) cq[nc++] = q;
+                if (detail::fetch_admit_eligible(d, use, lb, e)) cq[nc++] = q;
             }
             std::stable_sort(cq, cq + nc, [&](int a, int b) { return use[ids[pcie_i0[a]]] > use[ids[pcie_i0[b]]]; });
             int32_t vic[64];
