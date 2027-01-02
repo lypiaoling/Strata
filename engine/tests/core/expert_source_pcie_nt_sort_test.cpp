@@ -43,13 +43,14 @@ struct Fixture {
         d.fetch_min = 50;
     }
 
-    void expect_picks(const char* name, const float* use, std::initializer_list<int> order, bool reference = false) {
+    void expect_picks(const char* name, const float* use, std::initializer_list<int> order, bool reference = false,
+                      int staging_cap = 0) {
         // Check the selected set for every budget so ties and priority at the cutoff are observable.
         for (int m = 0; m <= kExperts; ++m) {
             int mq[kIds.size()];
             std::array<bool, kIds.size()> pick;
             pick.fill(true);
-            pick_window_pcie_misses(d, reference, m, kIds.data(), distinct.data(), nd, rows.data(), skip.data(),
+            pick_window_pcie_misses(d, reference, m, staging_cap, kIds.data(), distinct.data(), nd, rows.data(), skip.data(),
                                     use, mq, pick.data(), [&](int32_t e) {
                                         require(!reference && e != 6 && e != 7, "checked pinning of an excluded expert");
                                         return e != 5;  // expert 5 is pageable
@@ -100,6 +101,9 @@ int main(int argc, char** argv) {
         f.d.in_flight[1] = 1;
         f.expect_picks("mixed admission", mixed_use, nt_sort ? std::initializer_list<int>{1, 4, 2, 0, 3}
                                                              : std::initializer_list<int>{0, 1, 4, 2, 3});
+        // At m=2, expert 4 would fill the only staging slot first if both experts were picked.
+        f.expect_picks("staging cap of one", mixed_use, nt_sort ? std::initializer_list<int>{1}
+                                                                : std::initializer_list<int>{0, 1, 4, 2, 3}, false, 1);
         f.d.in_flight.clear();
         f.expect_picks("no in-flight table", mixed_use, {0, 1, 4, 2, 3});
         f.d.fetch_admit = 0;

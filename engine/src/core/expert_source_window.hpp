@@ -2,6 +2,7 @@
 
 #include "strata/core/expert_source.hpp"
 
+#include <algorithm>
 #include <cstdlib>
 
 namespace strata::core::detail {
@@ -26,7 +27,7 @@ inline bool fetch_admit_eligible(const ExpertDispatch& d, const float* use, size
 }
 
 template<class IsPinned>
-void pick_window_pcie_misses(const ExpertDispatch& d, bool reference, int m, const int32_t* ids,
+void pick_window_pcie_misses(const ExpertDispatch& d, bool reference, int m, int64_t staging_cap, const int32_t* ids,
                              const int64_t* distinct, int nd, const int* rows, const bool* skip_d,
                              const float* use, int* mq, bool* pick, IsPinned is_pinned) {
     std::fill_n(pick, nd, false);
@@ -43,18 +44,30 @@ void pick_window_pcie_misses(const ExpertDispatch& d, bool reference, int m, con
 
     // STRATA_PCIE_NT_SORT=1: protect cache admissions, then give the rest of the PCIe share to the most routes.
     static const bool nt_sort = [] { const char* v = std::getenv("STRATA_PCIE_NT_SORT"); return v && std::atoi(v) == 1; }();
-    if (nt_sort) {
-        std::stable_sort(mq, mq + nm, [&](int a, int b) {
+    if (nt_sort || use != nullptr) {
+        auto higher_priority = [&](int a, int b) {
             const int32_t ea = ids[distinct[a]], eb = ids[distinct[b]];
-            const bool aa = fetch_admit_eligible(d, use, lb, ea), ab = fetch_admit_eligible(d, use, lb, eb);
-            if (aa != ab) return aa;
-            if (!aa && rows[distinct[a]] != rows[distinct[b]]) return rows[distinct[a]] > rows[distinct[b]];
+            if (nt_sort) {
+                const bool aa = fetch_admit_eligible(d, use, lb, ea), ab = fetch_admit_eligible(d, use, lb, eb);
+                if (aa != ab) return aa;
+                if (!aa && rows[distinct[a]] != rows[distinct[b]]) return rows[distinct[a]] > rows[distinct[b]];
+            }
             return use != nullptr && use[ea] > use[eb];
-        });
-    } else if (use != nullptr) {
-        std::stable_sort(mq, mq + nm, [&](int a, int b) { return use[ids[distinct[a]]] > use[ids[distinct[b]]]; });
+        };
+        if (nm <= 64) {
+            for (int i = 1; i < nm; ++i) {
+                const int q = mq[i];
+                int j = i;
+                for (; j > 0 && higher_priority(q, mq[j - 1]); --j) mq[j] = mq[j - 1];
+                mq[j] = q;
+            }
+        } else {
+            std::stable_sort(mq, mq + nm, higher_priority);
+        }
     }
-    for (int j = 0; j < m && j < nm; ++j) pick[mq[j]] = true;
+    // Mark only the top misses that fit before dispatch visits them in routing order.
+    const int64_t limit = nt_sort ? std::min<int64_t>({m, nm, staging_cap > 0 ? staging_cap : 64, 64}) : std::min(m, nm);
+    for (int j = 0; j < limit; ++j) pick[mq[j]] = true;
 }
 
 }  // namespace strata::core::detail

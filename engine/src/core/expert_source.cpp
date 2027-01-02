@@ -6454,7 +6454,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         bool pick[kMaxWindowEntries];
         if (fetch_on) {
             int mq[kMaxWindowEntries];
-            detail::pick_window_pcie_misses(d, reference, m, ids, distinct, nd, rows, skip_d, use, mq, pick,
+            detail::pick_window_pcie_misses(d, reference, m, P.staging_cap, ids, distinct, nd, rows, skip_d, use, mq, pick,
                                            [&](int32_t e) { return d.src->pcie_pinned(d.layers, e); });
         }
         void* fs_wait_evs[64];
