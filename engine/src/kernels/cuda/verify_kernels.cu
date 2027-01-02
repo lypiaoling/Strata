@@ -6300,3 +6300,6 @@ bool gdn_mixer_coop_r97(float* state, const float* conv_hist, const float* qkv, 
 }
 
 }  // namespace strata::kernels
+#if defined(STRATA_RTX30_CUDA) && !defined(__HIPCC__)
+#include "mapped_expert_rows.cuh"
+#endif

@@ -1,11 +1,10 @@
-name: Build Strata v7.3 Windows sm_86 (v0.2.48 q4_lite W32 + PEFT Multi-LoRA)
+name: Build Strata v7.4 Windows sm_86 (v0.2.48 q4_lite W64 + PEFT Multi-LoRA)
 
 on:
   workflow_dispatch:
   push:
     branches:
-      - v7-0.2.48-sm86-w32-lora
-      - v7.3-relic-sm86-lora
+      - v7.4-relic-t2-sm86-lora
 
 jobs:
   build-win-sm86:
@@ -42,16 +41,17 @@ jobs:
         run: |
           cmake -G Ninja -S engine -B build-cpu `
             -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_CXX_FLAGS_INIT=/DSTRATA_VERIFY_MAX_T=64 `
             -DSTRATA_ENABLE_CUDA=OFF `
             -DSTRATA_BUILD_TESTS=ON `
             -DSTRATA_NATIVE_EXPERTS=ON `
             -DSTRATA_GEOMETRY=q4_lite `
-            -DSTRATA_WINDOW_MAX_T=32
+            -DSTRATA_WINDOW_MAX_T=64
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build build-cpu --target iq_avx2_parity speculative_controller_test rtx30_switch_test q6k_tc_exact_test -j 3
+          cmake --build build-cpu --target iq_avx2_parity speculative_controller_test rtx30_switch_test q6k_tc_exact_test window_limits_test -j 3
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $testOutput = ctest --test-dir build-cpu --no-tests=error --verbose `
-            -R '^(iq_avx2_parity|speculative_controller_test|rtx30_switch_test|q6k_tc_exact_test)$'
+            -R '^(iq_avx2_parity|speculative_controller_test|rtx30_switch_test|q6k_tc_exact_test|window_limits_test)$'
           $testExit = $LASTEXITCODE
           $testOutput | Write-Host
           if ($testExit -ne 0) { exit $testExit }
@@ -65,7 +65,7 @@ jobs:
       - name: Run VRAM fit regressions
         run: python -m unittest discover -s terminal/tests/terminal -p test_vram_fit.py
 
-      - name: Configure Strata (v0.2.48 q4_lite W32, sm_86 only)
+      - name: Configure Strata (v0.2.48 q4_lite W64, sm_86 only)
         shell: pwsh
         run: |
           $cuda = $env:CUDA_PATH.Replace([char]92, [char]47)
@@ -77,7 +77,7 @@ jobs:
             -DSTRATA_NATIVE_EXPERTS=ON `
             -DSTRATA_PORTABLE=ON `
             -DSTRATA_GEOMETRY=q4_lite `
-            -DSTRATA_WINDOW_MAX_T=32 `
+            -DSTRATA_WINDOW_MAX_T=64 `
             -DSTRATA_ENABLE_DF2_TREE16_CAL=OFF `
             -DSTRATA_KEEP_SYMBOLS=OFF `
             "-DCMAKE_CUDA_ARCHITECTURES=86-real" `
@@ -106,7 +106,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "--build-info failed with exit code $LASTEXITCODE" }
           $buildInfo = $info | ConvertFrom-Json -ErrorAction Stop
           if ($buildInfo.version -ne '0.1.100' -or $buildInfo.geometry -ne 'q4_lite' -or
-              $buildInfo.backend -ne 'cuda' -or $buildInfo.window_max_t -ne 32) {
+              $buildInfo.backend -ne 'cuda' -or $buildInfo.window_max_t -ne 64) {
             throw "Unexpected build info: $info"
           }
           Write-Host $info
@@ -120,9 +120,9 @@ jobs:
           dumpbin /dependents dist/strata.exe | Out-File -Encoding utf8 dist/dependents.txt
           Get-Content dist/dependents.txt
 
-      - name: Upload Windows sm_86 W32 artifact
+      - name: Upload Windows sm_86 W64 artifact
         uses: actions/upload-artifact@v4
         with:
-          name: strata-v7.3-0.2.48-win-sm86-w32-lora
+          name: strata-v7.4-0.2.48-win-sm86-w64-lora
           path: dist/
           retention-days: 7

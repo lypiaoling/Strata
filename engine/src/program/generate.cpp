@@ -6968,6 +6968,8 @@ int main(int argc, char** argv) {
             o.lookup_max_t = fix.lookup_max_t;
         }
     }
+    const char* confirm_env = ::strata::program::RuntimeConfig::value("STRATA_DF2_CONFIRM_COPY");
+    [[maybe_unused]] const bool df2_confirm_copy = confirm_env && std::strcmp(confirm_env, "1") == 0;
     {
 #if defined(STRATA_GPU_METAL)
 #if defined(STRATA_Q4_LITE)
@@ -6982,7 +6984,8 @@ int main(int argc, char** argv) {
             : strata::core::dflash2_lookup_cap(o.draft == "dflash2", o.lookup_max_t, df2_max_row);
 #endif
 #else
-        const int df2_max_row = (strata::kernels::kVerifyMaxT >= 17 && strata::spec::BwDeepSpec::enabled_env())
+        const int df2_max_row = ((strata::kernels::kVerifyMaxT >= 16 && df2_confirm_copy) ||
+                                 (strata::kernels::kVerifyMaxT >= 17 && strata::spec::BwDeepSpec::enabled_env()))
                                     ? (int) strata::kernels::kVerifyLongT
                                     : strata::core::Dflash2Drafter::kRows;
         const int capped = strata::core::dflash2_lookup_cap(o.draft == "dflash2", o.lookup_max_t, df2_max_row);
@@ -39020,6 +39023,20 @@ int main(int argc, char** argv) {
             using Df2Action = strata::spec::Df2AdaptiveSkip::Action;
             Df2Action next_df2_action = Df2Action::Draft;
 #if defined(STRATA_HAVE_DFLASH2)
+            // Require a deterministic draft to corroborate a suffix.
+            const bool confirm_copy = df2_confirm_copy &&
+                req_df2 && draft_on && !use_mtp && !linear_on && !batch_direct_slot && !req_mask &&
+                o.suffix_draft > 0 && o.lookup_chain == 0 && S_look >= 8 && !trace_nopick;
+            int copy_cooldown = 0;
+            bool copy_extended = false;
+            auto copy_width = [&](int count, int match, int64_t pos, bool extended) -> int {
+                if (copy_cooldown || match < 7 || count < 7 || pos >= o.max_context) return 0;
+                if (!extended && (match < 16 || count < 16) && count < 32) return 0;
+                const int cap = std::min({extended ? 64 : 16, count + 1, (int) S_look,
+                                          (int) std::min<int64_t>(64, o.max_context - pos)});
+                const int width = cap >= 8 ? policy.fit(cap) : 0;
+                return width >= 8 && width <= cap ? width : 0;
+            };
 #if defined(STRATA_GPU_METAL)
             const int df2_skip_min = strata::spec::df2_lookup_skip_min(8);
 #else
@@ -39044,6 +39061,22 @@ int main(int argc, char** argv) {
             // a long suffix match (or ShadowSam json/diff match >= shadow_skip_min, or R9700 high-certainty SAM fast-skip):
             // the next round's DFlash2 draft is deferred to that round's start (spec/window_rule.hpp)
             auto defer_df2 = [&](int a_) -> bool {
+                if (confirm_copy) {
+                    if (!copy_extended) return false;
+                    // The accepted tokens and bonus are already in the suffix history.
+                    // A short match, disabled graph or context boundary ends the streak.
+                    const int count = sfx_propose_once(S_look - 1);
+                    if (!copy_width(count, sfx_cached_match, p + a_ + 1, true)) {
+                        copy_extended = false;
+                        return false;
+                    }
+                    df2_deferred = true;
+                    dfr_sam_fast_skip = false;
+                    dfr_n = a_ + 1;
+                    dfr_pos = p;
+                    dfr_anchor = outv[(size_t) a_];
+                    return true;
+                }
                 if (o.suffix_draft <= 0 || !req_df2 || (use_mtp && strata::core::r9700_q4_draft_part("STRATA_R9700_Q4_HYBRID_MTP", false))) return false;
                 if (srv_sam_fast_skip_on && serve_ubtree_ready && req_sp.greedy && req_sp.temperature <= 0.0f &&
                     hist_n == 0 && !req_sp.logit_bias && req_logprobs < 0 && fol == nullptr &&
@@ -40231,16 +40264,25 @@ int main(int argc, char** argv) {
                         const int md = sfx_cached_match;
                         const int kd_cap = (srv_sfx_raw_max_t > 0 && sfx_cached_src == 1)
                             ? std::min(kd, std::max(0, srv_sfx_raw_max_t - 1)) : kd;
-                        const strata::spec::DraftPolicy::Pick pk = kd_cap > 0 ? policy.choose(S_mtp, kd_cap, md) : strata::spec::DraftPolicy::Pick{};
+                        int lookup_width = 0;
+                        if (confirm_copy) {
+                            if (copy_extended) lookup_width = copy_width(kd_cap, md, p, true);
+                            if (!lookup_width) copy_extended = false;
+                        } else if (kd_cap > 0) {
+                            const auto pk = policy.choose(S_mtp, kd_cap, md);
+                            if (pk.lookup && !trace_nopick)
+                                lookup_width = (srv_sfx_raw_max_t > 0 && sfx_cached_src == 1) ? std::min(pk.t, srv_sfx_raw_max_t) : pk.t;
+                        }
                         // the taps this round reads: on a layer split every stage's rows are gathered onto the drafter's
                         // card, and a bare ver.tap_dev() is one verifier's buffer - null on a stage that holds none of the
                         // tapped layers, which the drafter could only report as "the taps buffer moved after capture"
                         const float* tpd = df2_win_taps(dfr_n, err);
                         if (tpd == nullptr) { std::printf("ERR %s%c", err.c_str(), 10); return 1; }
-                        if (kd_cap > 0 && pk.lookup && !trace_nopick) {
+                        if (lookup_width > 0) {
                             dfr_lookup = true;
-                            dfr_T = (srv_sfx_raw_max_t > 0 && sfx_cached_src == 1) ? std::min(pk.t, srv_sfx_raw_max_t) : pk.t;
+                            dfr_T = lookup_width;
                             dfr_match = md;
+                            if (confirm_copy) srv_have_tree = false;
                             if (solo_df2_defer && n_stages == 1) {
 #if defined(STRATA_Q4_LITE)
                                 if (!defer_solo_df2(tpd, dfr_pos, dfr_n)) { std::printf("ERR %s\n", err.c_str()); return 1; }
@@ -40337,6 +40379,28 @@ int main(int argc, char** argv) {
                             std::copy_n(span.ids.begin(),T-1,drafts.begin());
                         }
                     }
+#if defined(STRATA_HAVE_DFLASH2)
+                    if (!spans && confirm_copy && !df2_probe_round && !first_window && !merged && !dfr_lookup && !sam_fast_skip_round) {
+                        const int count = sfx_propose_once(S_look - 1);
+                        const int match = sfx_cached_match;
+                        const int required = match >= 16 && count >= 16 ? 1 : 2;
+                        const int width = copy_width(count, match, p, false);
+                        if (width && T > required &&
+                            std::equal(sbuf.begin(), sbuf.begin() + required, drafts.begin())) {
+                            // Window construction reads sbuf directly, preserving the draft diagnostics.
+                            T = o.lookup_max_t > 0 ? graph_fits(width, p) : width;
+                            if (T < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            from_sfx = true;
+                            sfx_match = match;
+                            srv_have_tree = false;
+                            if (df2_trace != nullptr) {
+                                tr_k = std::min(count, 16);
+                                tr_match = match;
+                                std::copy_n(sbuf.begin(), tr_k, tr_s.begin());
+                            }
+                        }
+                    } else
+#endif
                     if (!spans && !df2_probe_round && o.suffix_draft > 0 && !first_window && !dfr_lookup && !sam_fast_skip_round) {
                         const int k = sfx_propose_once(S_look - 1);
                         sfx_match = sfx_cached_match;
@@ -41395,6 +41459,13 @@ int main(int argc, char** argv) {
                     srv_bw_b3_n = 0;
                     srv_bw_avail_k = 0;
                     srv_bw_prov = {};
+                }
+#endif
+#if defined(STRATA_HAVE_DFLASH2)
+                if (confirm_copy) {
+                    copy_extended = from_sfx && !merged && !srv_round_tree && T >= 8 && a == T - 1;
+                    if (from_sfx && 2 * a < T - 1) copy_cooldown = a ? 2 : 4;
+                    else if (copy_cooldown) --copy_cooldown;
                 }
 #endif
 #if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)

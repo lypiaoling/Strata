@@ -8,6 +8,8 @@
 #include "strata/core/q4_opt.hpp"
 #define STRATA_Q81_FASTMATH_DIV 1   // #3948: the q8_1 tails divide as native_mmvq.cu (--use_fast_math) does, see q8_1_finite.hpp
 #include "strata/kernels/q8_1_finite.hpp"   // #606: q8_1_ds
+#include "strata/core/per_device_flag.hpp"
+#include "strata/core/runtime_option.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
 #include "strata/kernels/fused_gr.hpp"
@@ -548,7 +550,8 @@ bool gr_up_wide_on() {
     return false;
 #else
     static const int env = [] {
-        const char* v = std::getenv("STRATA_GR_UP_WIDE");
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_GR_UP_WIDE", option);
         return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
     if (env >= 0) return env != 0;
@@ -1517,7 +1520,8 @@ __global__ void __launch_bounds__(32) gr_down_w1_cs_kernel(GrMulti m) {
 
 bool gb10_gr_down_w1_on() {
     static const int env = [] {
-        const char* v = std::getenv("STRATA_GB10_GR_DOWN_W1");
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_GB10_GR_DOWN_W1", option);
         if (v == nullptr || v[0] == '\0') return -1;
         return std::atoi(v) != 0 ? 1 : 0;
     }();
@@ -1659,7 +1663,8 @@ namespace {
 // default config) did not show the +2.8-3.5% of bench #832 (medians 0.97-0.99 of the off arm).
 bool gr_down_max4() {
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_GR_DOWN_MAX4");
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_GR_DOWN_MAX4", option);
         return v != nullptr && std::atoi(v) != 0;
     }();
     return on;
@@ -1669,7 +1674,11 @@ bool gr_down_max4() {
 // STRATA_GR_NORM_FAST=0 / 1 forces it off / on
 bool norm_fast_on() {
 #if defined(__HIPCC__)
-    static const int env = [] { const char* e = std::getenv("STRATA_GR_NORM_FAST"); return e != nullptr ? (std::atoi(e) != 0 ? 1 : 0) : -1; }();
+    static const int env = [] {
+        char option[32]{};
+        const char* e = strata::core::runtime_option("STRATA_GR_NORM_FAST", option);
+        return e != nullptr ? (std::atoi(e) != 0 ? 1 : 0) : -1;
+    }();
     if (env >= 0) return env != 0;
     static int per_dev[64];   // 0 unknown, 1 no, 2 yes
     int dev = 0;
@@ -1681,14 +1690,19 @@ bool norm_fast_on() {
     return per_dev[dev] == 2;
 #else
     // CUDA: opt-in with STRATA_GR_NORM_FAST=1 (measured on sm_70 only)
-    static const bool on = [] { const char* e = std::getenv("STRATA_GR_NORM_FAST"); return e != nullptr && std::atoi(e) != 0; }();
+    static const bool on = [] {
+        char option[32]{};
+        const char* e = strata::core::runtime_option("STRATA_GR_NORM_FAST", option);
+        return e != nullptr && std::atoi(e) != 0;
+    }();
     return on;
 #endif
 }
 
 // STRATA_QFUSE_HC_LOCAL=0 puts the atomic-tail up kernel back under STRATA_QFUSE_HC (default: the 32-column kernel)
 bool qfuse_hc_local() {
-    const char* e = std::getenv("STRATA_QFUSE_HC_LOCAL");
+    char option[32]{};
+    const char* e = strata::core::runtime_option("STRATA_QFUSE_HC_LOCAL", option);
     return e == nullptr || std::atoi(e) != 0;
 }
 // gr_up75_kernel for 3+ tokens. LR == 320 keeps the existing defaults and STRATA_GR_UP75=0 / 1 override.
@@ -1697,7 +1711,8 @@ bool up75_on() {
 #if !defined(__HIPCC__)
     if constexpr (LR == 256) {
         static const bool opt_in = [] {
-            const char* v = std::getenv("STRATA_GR_UP75");
+            char option[32]{};
+            const char* v = strata::core::runtime_option("STRATA_GR_UP75", option);
             return v != nullptr && std::atoi(v) >= 2;
         }();
         return opt_in;
@@ -1707,7 +1722,11 @@ bool up75_on() {
 #if defined(__HIPCC__)
     return false;
 #else
-    static const int env = [] { const char* v = std::getenv("STRATA_GR_UP75"); return v ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
+    static const int env = [] {
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_GR_UP75", option);
+        return v ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    }();
     if (env >= 0) return env != 0;
     static int per_dev[64];   // 0 unknown, 1 no, 2 yes
     int dev = 0;
@@ -1729,7 +1748,11 @@ int down_tg(int ct) {
     (void) ct;
     return 0;
 #else
-    static const int env = [] { const char* v = std::getenv("STRATA_GR_DOWN_TG"); return v ? std::atoi(v) : -1; }();
+    static const int env = [] {
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_GR_DOWN_TG", option);
+        return v ? std::atoi(v) : -1;
+    }();
     if (ct < 2) return 0;
     if (env >= 0) return env > 0 && env <= 4 && ct % env == 0 ? env : 0;
     // fused_gr_bench cold on an RTX 2080 Ti (down incl. a stamp): T 4 29.1 -> 27.3 us, T 6 38.5 -> 32.2 with pairs;
@@ -1755,7 +1778,11 @@ int down_tg(int ct) {
 // STRATA_GR_R2 (v3 read, 5..8-token launches; default 2): 0 = the generic kernels as before, 1 / 2 / 4 = the exact-T kernels with that many down
 // rows per warp (the same dots in the same order, so the same bits; fewer blocks stage the same activations less often)
 static int gr_r2() {
-    static const int v = [] { const char* e = std::getenv("STRATA_GR_R2"); return e != nullptr ? std::atoi(e) : 2; }();
+    static const int v = [] {
+        char option[32]{};
+        const char* e = strata::core::runtime_option("STRATA_GR_R2", option);
+        return e != nullptr ? std::atoi(e) : 2;
+    }();
     return v == 1 || v == 2 || v == 4 ? v : 0;
 }
 
@@ -1881,7 +1908,11 @@ bool gr_v70_wanted() {
     if constexpr (!kV70Shape) {
         return false;
     } else {
-        static const bool env = [] { const char* v = std::getenv("STRATA_GR_V70"); return v != nullptr && std::atoi(v) != 0; }();
+        static const bool env = [] {
+            char option[32]{};
+            const char* v = strata::core::runtime_option("STRATA_GR_V70", option);
+            return v != nullptr && std::atoi(v) != 0;
+        }();
         return env && cur_dev_volta();
     }
 }
@@ -1975,7 +2006,8 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
     strata::dispatch::kernel(strata::dispatch::kHc, variant, m.a[0].s_down != nullptr ? 1 : 0, tv, chunk_tok, n_tok);
     const size_t per_tok = (staged ? (size_t) 2 * H_TILE : (size_t) tv) * sizeof(float);
     static const bool no_multi_gr = [] {
-        const char* no = std::getenv("STRATA_NO_MULTI_GR");
+        char option[32]{};
+        const char* no = strata::core::runtime_option("STRATA_NO_MULTI_GR", option);
         return no != nullptr && no[0] != '\0' && no[0] != '0';
     }();
     const bool exact_t = !no_multi_gr;
@@ -2122,7 +2154,8 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long 
 
 /// STRATA_HC_SPLIT: unset or 2 = the newest the check accepts (staged), 1 = at most split, 0 = the plain read
 int env_variant() {
-    const char* e = std::getenv("STRATA_HC_SPLIT");
+    char option[32]{};
+    const char* e = strata::core::runtime_option("STRATA_HC_SPLIT", option);
     if (e == nullptr || e[0] == '\0') return kHcStaged;
     if (e[0] == '0') return kHcPlain;
     if (e[0] == '1') return kHcSplit;
@@ -2902,6 +2935,147 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
         if (owner) part[((size_t) tk * Q8_NKC + kc) * PR + prow] = v;
     }
 }
+
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+// Two rows per warp, unchanged FP32 activation staging, FMA and butterfly order.
+static bool use_down_pair() {
+    static const bool requested = [] {
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_HC_DOWN_PAIR", option);
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    if (!requested) return false;
+    static strata::core::PerDeviceFlag<> supported;
+    int dev = 0;
+    return cudaGetDevice(&dev) == cudaSuccess && supported.get(dev, [](int d) {
+        int major = 0, minor = 0;
+        return cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+               cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
+               major == 8 && minor == 6;
+    });
+}
+
+template <int T>
+__global__ void __launch_bounds__(THREADS, 2) gr_down_q8_pair_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
+    constexpr int RPW = 2;
+    static_assert(Q8B == 34 && Q8_KC % 128 == 0 && D % 128 == 0 && LR % (WARPS * RPW) == 0);
+    constexpr int P = pow2_ceil(T);
+    constexpr int RG_ = LR / (WARPS * RPW);
+    __shared__ __align__(16) float xs[T][Q8_KC];
+    __shared__ float red[WARPS][T];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int rg = blockIdx.x, kc = blockIdx.y, c = kc / Q8_CPS;
+    const bool inj = rg == RG_;
+    const bool inj_bf16 = inj && m.a[0].q8_inject == nullptr;
+    const int nrows = inj ? (((m.a[0].q8_inject != nullptr || m.a[0].w_inject != nullptr) && warp < HC) ? 1 : 0) : RPW;
+    const int row0 = inj ? warp : (rg * WARPS + warp) * RPW;
+    const uint8_t* wb = inj ? m.a[0].q8_inject : m.a[0].q8_down;
+    const int sub = lane & 7, bl = lane >> 3;
+    const int tk = tsum_token<P>(lane);
+    const bool owner = lane == tsum_lane<P>(tk) && tk < T;
+    float ssp[P];
+#pragma unroll
+    for (int k = 0; k < P; ++k) ssp[k] = 0.0f;
+    {
+        // the staging loads of all T tokens issued together (Q8_KC / 4 = 160 <= THREADS, so each thread has at most one chunk a token):
+        // the plain loop below ends every token's loads with a store to shared memory and waits a memory latency a token.  The same
+        // values in the same operation order.
+        static_assert(Q8_KC / 4 <= THREADS, "one staging chunk a thread");
+        if (t < Q8_KC / 4) {
+            const int col = kc * Q8_KC + 4 * t;
+            float4 rr[T], bb[T], gn[T];
+            float gwk[T];
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                const FusedGrArgs& a = m.a[k];
+                rr[k] = *reinterpret_cast<const float4*>(a.R + col);
+                gn[k] = *reinterpret_cast<const float4*>(a.w_norm + col);
+                gwk[k] = 0.0f;
+                if (a.apply) {
+                    bb[k] = *reinterpret_cast<const float4*>(a.bo_prev + (col - c * N));
+                    gwk[k] = 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC);
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                float4 r = rr[k];
+                if (m.a[k].apply) {
+                    const float4 b = bb[k];
+                    r.x = fmaf(b.x, gwk[k], r.x); r.y = fmaf(b.y, gwk[k], r.y);
+                    r.z = fmaf(b.z, gwk[k], r.z); r.w = fmaf(b.w, gwk[k], r.w);
+                }
+                const float4 g = gn[k];
+#if STRATA_GR_FAST_SSP_LOCKED
+                ssp[k] = gr_ssp4_locked(r);   // locked FMA order: NVVM must not re-contract or re-fold ssp[k] into the chain across CUDA toolkits; this runs once per thread (Q8_KC / 4 <= THREADS), so = matches the q4 and soa128 down kernels
+#else
+                if constexpr (GR_SSP_X_FIRST && T == 2) ssp[k] += gr_ssp4_locked(r, true);
+                else ssp[k] += gr_ssp4_released(r);
+#endif
+                *reinterpret_cast<float4*>(&xs[k][4 * t]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
+            }
+        }
+    }
+    {
+        const float v = tsum<P>(ssp, lane);
+        if (owner) red[warp][tk] = v;
+    }
+    uint32_t q[RPW][Q8_SPB];
+    float dq[RPW][Q8_SPB];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        if (r >= nrows || inj_bf16) break;
+        const uint8_t* row = wb + (size_t) (row0 + r) * (D / 32) * Q8B + (size_t) kc * (Q8_KC / 32) * Q8B;
+#pragma unroll
+        for (int s = 0; s < Q8_SPB; ++s) {
+            const uint8_t* blk = row + (4 * s + bl) * Q8B;
+            dq[r][s] = q8_half(q8_ld16(blk));
+            // Each warp reads four contiguous 34-byte blocks. An 8-byte load
+            // stays inside the 136-byte group. Only offset 6 crosses a pair,
+            // and in that case the next lane always has the following word.
+            const int off = bl * Q8B + 2 + 4 * sub;
+            const auto* group = reinterpret_cast<const uint2*>(row + s * 4 * Q8B);
+            const uint2 u = __ldg(group + (off >> 3));
+            const unsigned next = __shfl_down_sync(0xffffffffu, u.x, 1);
+            q[r][s] = __funnelshift_r(off & 4 ? u.y : u.x, off & 4 ? next : u.y, (off & 2) * 8);
+        }
+    }
+    __syncthreads();
+    if (rg == 0 && t < T) {
+        float s = 0.0f;
+        for (int w = 0; w < WARPS; ++w) s += red[w][t];
+        ssg[t * Q8_NKC + kc] = s;
+    }
+    if (nrows == 0) return;
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        if (r >= nrows) break;
+        float acc[P];
+#pragma unroll
+        for (int k = 0; k < P; ++k) acc[k] = 0.0f;
+#pragma unroll
+        for (int s = 0; s < Q8_SPB; ++s) {
+            const int v = 32 * (4 * s + bl) + 4 * sub;
+            float4 w;
+            if (inj_bf16) {
+                const uint2 b = *reinterpret_cast<const uint2*>(m.a[0].w_inject + (size_t) row0 * D + (size_t) kc * Q8_KC + v);
+                w = make_float4(__uint_as_float(b.x << 16), __uint_as_float(b.x & 0xffff0000u),
+                                __uint_as_float(b.y << 16), __uint_as_float(b.y & 0xffff0000u));
+            } else {
+                w = q8_four(q[r][s], dq[r][s]);
+            }
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                const float4 x = *reinterpret_cast<const float4*>(&xs[k][v]);
+                acc[k] = fmaf(w.x, x.x, acc[k]); acc[k] = fmaf(w.y, x.y, acc[k]);
+                acc[k] = fmaf(w.z, x.z, acc[k]); acc[k] = fmaf(w.w, x.w, acc[k]);
+            }
+        }
+        const int prow = inj ? LR + warp : row0 + r;
+        const float v = tsum<P>(acc, lane);
+        if (owner) part[((size_t) tk * Q8_NKC + kc) * PR + prow] = v;
+    }
+}
+#endif
 
 #if !defined(__HIPCC__)
 // Opt-in zero-spill 0-ULP Q8_0 down kernel (STRATA_GR_DOWN_NOSPILL=1):
@@ -4314,7 +4488,8 @@ static bool hc_q8_sm120_q4_opt() {
     if constexpr (N != 2048 || HC != 4 || LR != 256) return false;
     if (!strata::core::q4_opt_enabled()) return false;
     static const int env = [] {
-        const char* v = std::getenv("STRATA_HC_Q8_Q4");
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_HC_Q8_Q4", option);
         return (v && v[0] != '\0') ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
     if (env == 0) return false;
@@ -4708,7 +4883,8 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_q4_8_kernel(GrMulti m, co
 // =================================================================================================
 #if !defined(__HIPCC__)
 static int hc_q8_fast_mode() {
-    const char* v = std::getenv("STRATA_HC_Q8_FAST");
+    char option[32]{};
+    const char* v = strata::core::runtime_option("STRATA_HC_Q8_FAST", option);
     if (v != nullptr && v[0] != '\0') return std::atoi(v);
     return hc_q8_sm120_q4_opt() ? 1 : 0;
 }
@@ -5837,7 +6013,8 @@ static int hc_q8_tc_mode() {
     return 0;
 #else
     static const int env = [] {
-        const char* v = std::getenv("STRATA_HC_Q8_TC");
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_HC_Q8_TC", option);
         if (v == nullptr || v[0] == '\0') return -1;
         return std::atoi(v);
     }();
@@ -5882,7 +6059,8 @@ static bool hc_q8_sm80_fast() {
 static int hc_q8_up_fast_mode() {
     if constexpr (N != 2048 || HC != 4 || LR != 256) return 0;
     if (!strata::core::q4_opt_enabled()) return 0;
-    const char* v = std::getenv("STRATA_HC_Q8_UP_FAST");
+    char option[32]{};
+    const char* v = strata::core::runtime_option("STRATA_HC_Q8_UP_FAST", option);
     if (v == nullptr || v[0] == '\0') return 0;
     const int x = std::atoi(v);
     return x > 0 ? x : 0;
@@ -5994,7 +6172,8 @@ static int hc_q8_bf16tc_mode() {
     return 0;
 #else
     static const int env = [] {
-        const char* v = std::getenv("STRATA_HC_Q8_BF16TC");
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_HC_Q8_BF16TC", option);
         if (v == nullptr || v[0] == '\0') return -1;
         return std::atoi(v);
     }();
@@ -6009,16 +6188,27 @@ static int hc_q8_bf16tc_mode() {
 template <int T>
 static void launch_down_fast_pfs(const GrMulti& m, float* part, float* ssg, cudaStream_t st) {
     static const int rpw_env = [] {
-        const char* v = std::getenv("STRATA_GR_DOWN_RPW");
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_GR_DOWN_RPW", option);
         if (v == nullptr) return -1;
         const int x = std::atoi(v);
         return (x == 1 || x == 2) ? x : 4;
     }();
 #if !defined(__HIPCC__)
     static const bool nospill_env = [] {
-        const char* v = std::getenv("STRATA_GR_DOWN_NOSPILL");
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_GR_DOWN_NOSPILL", option);
         return v != nullptr && v[0] == '1';
     }();
+#if defined(STRATA_Q4_OPT)
+    if constexpr ((T == 2 || T == 3) && N == 2048 && HC == 4 && LR == 256) {
+        if (rpw_env < 0 && !nospill_env && use_down_pair() &&
+            ((reinterpret_cast<uintptr_t>(m.a[0].q8_down) | reinterpret_cast<uintptr_t>(m.a[0].q8_inject)) & 7) == 0) {
+            gr_down_q8_pair_kernel<T><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+            return;
+        }
+    }
+#endif
     if (rpw_env < 0 && nospill_env) {
         if constexpr (T == 1) {
             gr_down_q8_fast_kernel<1, 1, true><<<dim3(LR / (WARPS * 1) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
@@ -6175,20 +6365,31 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     }
     // On CUDA sm_80+, default to the exact-FP32-activation gr_down_q8_fast_kernel<T, 4, true> + gr_up_q8_fast_kernel
     // (transposed butterfly + prefetched Q8_0 weights; beats BF16 HC across T=1..8 with 0 KLD loss on force_check.py).
-    static const int ts_env = [] { const char* v = std::getenv("STRATA_TSUM"); return v ? std::atoi(v) : -1; }();
-    static const int pfs_env = [] { const char* v = std::getenv("STRATA_GR_Q8_PFS"); return v ? std::atoi(v) : -1; }();
+    static const int ts_env = [] {
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_TSUM", option);
+        return v ? std::atoi(v) : -1;
+    }();
+    static const int pfs_env = [] {
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_GR_Q8_PFS", option);
+        return v ? std::atoi(v) : -1;
+    }();
     static const int down_mode = [] {
-        const char* v = std::getenv("STRATA_GR_Q8_DOWN_MODE");
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_GR_Q8_DOWN_MODE", option);
         const int x = v ? std::atoi(v) : 0;
         return (x == 1 || x == 2) ? x : 0;
     }();
     static const int up_cols = [] {
-        const char* v = std::getenv("STRATA_GR_Q8_UP_COLS");
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_GR_Q8_UP_COLS", option);
         const int x = v ? std::atoi(v) : 0;
         return (x == 16 || x == 8 || x == 4 || x == 2) ? x : 0;
     }();
     static const int up_mode = [] {
-        const char* v = std::getenv("STRATA_GR_Q8_UP_MODE");
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_GR_Q8_UP_MODE", option);
         return (v && std::atoi(v) == 2) ? 2 : 1;
     }();
     const bool ts = (ts_env >= 0) ? (ts_env != 0) : hc_q8_sm80_fast();
@@ -6208,7 +6409,12 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
 #if !STRATA_GR_FAST_BUILD
     if (m.a[0].q8_mixed != nullptr && qfuse_hc_local()) {   // HIP (not gfx906): the block owns a q8_1 group
-        static const int upg = [] { const char* v = std::getenv("STRATA_GR_Q32_G"); const int g = v ? std::atoi(v) : 1; return g == 2 || g == 4 || g == 8 ? g : 1; }();
+        static const int upg = [] {
+            char option[32]{};
+            const char* v = strata::core::runtime_option("STRATA_GR_Q32_G", option);
+            const int g = v ? std::atoi(v) : 1;
+            return g == 2 || g == 4 || g == 8 ? g : 1;
+        }();
         if (upg == 2) gr_up_q8_q32_kernel<T, 2><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
         else if (upg == 4) gr_up_q8_q32_kernel<T, 4><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
         else if (upg == 8) gr_up_q8_q32_kernel<T, 8><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);
@@ -6258,13 +6464,20 @@ void launch_q8(const GrMulti& m, float* scratch, cudaStream_t st, unsigned long 
 #if STRATA_GR_FAST_BUILD
 int g_gr_fast = -1;   // fused_gr_set_fast (the bench); -1 = STRATA_GR_FAST, else the card's default
 static bool gr_fast() {
-    static const int env = [] { const char* v = std::getenv("STRATA_GR_FAST"); return v ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
+    static const int env = [] {
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_GR_FAST", option);
+        return v ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    }();
     if (g_gr_fast >= 0) return g_gr_fast != 0;
     if (env >= 0) return env != 0;
 #if defined(__HIPCC__)
     return true;
 #else
-    { const char* v = std::getenv("STRATA_SM70_TABLE"); return cur_dev_volta() && v != nullptr && std::atoi(v) != 0; }   // PR 1401: opt-in   // CUDA: on Volta (V100-SXM2: 50.9 -> 46.7 us a read at T 1, bitwise); elsewhere opt-in
+    // PR 1401: on Volta (V100-SXM2: 50.9 -> 46.7 us a read at T 1, bitwise); elsewhere opt-in.
+    char option[32]{};
+    const char* v = strata::core::runtime_option("STRATA_SM70_TABLE", option);
+    return cur_dev_volta() && v != nullptr && std::atoi(v) != 0;
 #endif
 }
 #else
@@ -6306,7 +6519,11 @@ static bool gr_v3_default_on(int dev) {
 // warp are slower (2 = +17% at T4) and stay off.  Default: 5 on a compute capability 12.0 card, 0 elsewhere (unmeasured there);
 // STRATA_GR_V3_PF=0 restores the plain kernels, any value forces that mask.
 static int v3_pf_mask() {
-    static const int env = [] { const char* e = std::getenv("STRATA_GR_V3_PF"); return e != nullptr ? std::atoi(e) : -1; }();
+    static const int env = [] {
+        char option[32]{};
+        const char* e = strata::core::runtime_option("STRATA_GR_V3_PF", option);
+        return e != nullptr ? std::atoi(e) : -1;
+    }();
     if (env >= 0) return env;
 #if defined(__HIPCC__)
     return 0;
@@ -6745,7 +6962,8 @@ static bool hc_bf16tc_native_on() {
     return false;
 #else
     static const bool env_on = [] {
-        const char* v = std::getenv("STRATA_HC_BF16TC");
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_HC_BF16TC", option);
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
     }();
     if (!env_on) return false;
@@ -6762,7 +6980,8 @@ static bool hc_bf16tc_pdl_on() {
     return false;
 #else
     static const bool env_on = [] {
-        const char* v = std::getenv("STRATA_HC_BF16TC_PDL");
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_HC_BF16TC_PDL", option);
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
     }();
     return env_on && hc_bf16tc_native_on() && UPM_COLS == 16 && HC == 4;
@@ -6775,7 +6994,8 @@ static bool hc_bf16tc_ng4_on() {
     return false;
 #else
     static const bool env_on = [] {
-        const char* v = std::getenv("STRATA_HC_BF16TC_NG4");
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_HC_BF16TC_NG4", option);
         return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
     }();
     return env_on && hc_bf16tc_native_on();
@@ -6789,7 +7009,8 @@ static bool hc_bf16tc_fuse_red_on() {
 #if defined(__HIPCC__)
     return false;
 #else
-    const char* v = std::getenv("STRATA_HC_BF16TC_FUSE_RED");
+    char option[32]{};
+    const char* v = strata::core::runtime_option("STRATA_HC_BF16TC_FUSE_RED", option);
     if (v == nullptr || v[0] != '1' || v[1] != '\0') return false;
     if (!hc_bf16tc_native_on()) return false;
     if ((size_t) BF_NKC * (size_t) (PR + BF_RG64 + 1) > (size_t) D) return false;
@@ -6814,7 +7035,8 @@ static int hc_bf16tc_sm120_mode() {
     if constexpr (N != 2048 || HC != 4 || LR != 256) return 0;
     int mode = g_bf16tc_sm120_override;
     if (mode < 0) {
-        const char* v = std::getenv("STRATA_HC_BF16TC_SM120");
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_HC_BF16TC_SM120", option);
         if (v == nullptr || v[0] == '\0') return 0;
         mode = std::atoi(v);
     }
@@ -9389,7 +9611,11 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         return q8;
     }
     // the two-kernel read above (another summation order): STRATA_GR_V3=0 / 1, unset = gr_v3_default_on (a 12.0 card with > 13 GiB)
-    static const int v3_env = [] { const char* v = std::getenv("STRATA_GR_V3"); return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
+    static const int v3_env = [] {
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_GR_V3", option);
+        return v != nullptr ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    }();
     static int split3[64] = {};   // per device: 0 = not decided yet, 1 / 2 = column halves S, -1 = does not fit
     int dev3 = 0;
     cudaGetDevice(&dev3);
@@ -9488,7 +9714,11 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     // per verify window).  Its fixed-order finish sums the K slices in another order than the single-token
     // fused_gr_read, so the multi-token read is then no longer bitwise equal to T single-token calls (gr_parity's
     // contract); off by default for that reason.
-    static const bool split_on = std::getenv("STRATA_GR_SPLIT") && std::string(std::getenv("STRATA_GR_SPLIT")) == "1";
+    static const bool split_on = [] {
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_GR_SPLIT", option);
+        return v && std::strcmp(v, "1") == 0;
+    }();
     if (split_on && a[0].s_down == nullptr) {   // its K-split down reads bf16 rows (not STRATA_HC_REQ8)
         const bool fast = gr_fast();
         if (fast) gr_norm_fast_kernel<<<n_tok, THREADS, 0, st>>>(m);
@@ -10702,7 +10932,8 @@ __global__ void __launch_bounds__(256) gr_wide_up_mix_q8_pdl_32_kernel(
 }
 
 static int hc_wide_fused_mode() {
-    const char* v = std::getenv("STRATA_HC_WIDE_FUSED");
+    char option[32]{};
+    const char* v = strata::core::runtime_option("STRATA_HC_WIDE_FUSED", option);
     const int env = (v == nullptr || v[0] == '\0') ? -1 : std::atoi(v);
     if (env == 0) return 0;
     static const bool bin_ok = [] {
@@ -10733,7 +10964,8 @@ static int hc_wide_fused_mode() {
 
 static bool hc_wide_enabled() {
     static const int env = [] {
-        const char* v = std::getenv("STRATA_HC_WIDE");
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_HC_WIDE", option);
         return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 1;
     }();
     return env != 0;
@@ -10783,7 +11015,8 @@ static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch,
     if (cudaPeekAtLastError() != cudaSuccess) return false;
 
     static const int down_ks_env = [] {
-        const char* v = std::getenv("STRATA_HC_WIDE_DOWN_KS");
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_HC_WIDE_DOWN_KS", option);
         return (v != nullptr && v[0] != '\0') ? std::atoi(v) : 1;
     }();
 #if defined(__HIPCC__)
@@ -10916,7 +11149,7 @@ struct GrWideExactArgs {
 
 // Pre-pass: compute xn = (R + bo_prev * gw) * w_norm and exact ssg ONCE (1.0x R/bo_prev HBM read!).
 __global__ void __launch_bounds__(THREADS) gr_wide_exact_norm_kernel(
-    GrWideExactArgs args, float* __restrict__ xn, float* __restrict__ ssg) {
+    GrWideExactArgs args, float* __restrict__ xn, float* __restrict__ ssg, bool write_residual) {
 #if STRATA_GR_Q8_TC_SM80
     __shared__ float red[WARPS];
     const int t = (int) threadIdx.x;
@@ -10937,6 +11170,8 @@ __global__ void __launch_bounds__(THREADS) gr_wide_exact_norm_kernel(
             r.x = fmaf(b.x, gw, r.x); r.y = fmaf(b.y, gw, r.y);
             r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
         }
+        if (write_residual && args.apply)
+            *reinterpret_cast<float4*>(args.R_out + (size_t) tk * D + col) = r;
 #if STRATA_GR_FAST_SSP_LOCKED
         ssp += gr_ssp4_locked(r);
 #else
@@ -10958,6 +11193,135 @@ __global__ void __launch_bounds__(THREADS) gr_wide_exact_norm_kernel(
     (void) args; (void) xn; (void) ssg;
 #endif
 }
+
+#if defined(STRATA_Q4_OPT)
+// One block owns eight adjacent down rows and one normalization chunk for
+// every token. Decode the weights once, then reuse them across token warps.
+// Keep each lane's original sequence of four FMAs and its warp reduction.
+template<bool Full>
+__global__ void __launch_bounds__(256, 2) gr_down_fp32_tile(
+    GrWideExactArgs args, const float* __restrict__ xn, float* __restrict__ part) {
+#if STRATA_GR_Q8_TC_SM80
+    constexpr int Rows = 8, Tokens = 8;
+    __shared__ float4 weights[Rows][Q8_KC / 4];
+    const int kc = blockIdx.y;
+    const int first = blockIdx.x * Rows;
+    const bool inject = first == LR;
+    if (inject && !args.has_inj) return;
+    const int tid = threadIdx.x, lane = tid & 31;
+    const int n = inject ? HC : Rows;
+    const uint8_t* src = inject ? args.q8_inject : args.q8_down + first * (D / 32) * Q8B;
+    for (int idx = tid; idx < Rows * (Q8_KC / 4); idx += blockDim.x) {
+        const int row = idx / (Q8_KC / 4);
+        const int j = idx % (Q8_KC / 4);
+        if (row >= n) {
+            weights[row][j] = make_float4(0, 0, 0, 0);
+            continue;
+        }
+        const uint8_t* block = src + (row * (D / 32) + kc * (Q8_KC / 32) + j / 8) * Q8B;
+        const int b = 2 + (j & 7) * 4;
+        const uint32_t q = q8_ld16(block + b) | (q8_ld16(block + b + 2) << 16);
+        weights[row][j] = q8_four(q, q8_half(q8_ld16(block)));
+    }
+    __syncthreads();
+    const int base = (tid >> 5) * Tokens;
+    if (!Full && base >= args.n_tok) return;
+    float accum[Rows][Tokens] = {};
+    const float4* x = reinterpret_cast<const float4*>(xn + base * D + kc * Q8_KC);
+#pragma unroll 1
+    for (int s = 0; s < Q8_SPB; ++s) {
+        const int j = s * 32 + lane;
+        float4 v[Tokens];
+#pragma unroll
+        for (int k = 0; k < Tokens; ++k)
+            v[k] = __ldg(x + (Full || base + k < args.n_tok ? k : 0) * (D / 4) + j);
+#pragma unroll
+        for (int row = 0; row < Rows; ++row) {
+            const float4 w = weights[row][j];
+#pragma unroll
+            for (int k = 0; k < Tokens; ++k) {
+                float a = fmaf(w.x, v[k].x, accum[row][k]);
+                a = fmaf(w.y, v[k].y, a);
+                a = fmaf(w.z, v[k].z, a);
+                accum[row][k] = fmaf(w.w, v[k].w, a);
+            }
+        }
+    }
+    const int token = tsum_token<Tokens>(lane);
+#pragma unroll
+    for (int row = 0; row < Rows; ++row) {
+        const float y = tsum<Tokens>(accum[row], lane);
+        if (lane == tsum_lane<Tokens>(token) && row < n && (Full || base + token < args.n_tok))
+            part[((base + token) * Q8_NKC + kc) * PR + first + row] = y;
+    }
+#endif
+}
+// Every warp contracts the same 8-column weight tile with up to 8 tokens.
+// Preserve the four ordered 2-block FMA chains and the pairwise final sum.
+__global__ void __launch_bounds__(256, 2) gr_up_fp32_tile(
+    GrWideExactArgs a, const float* __restrict__ mid_rs, const float* __restrict__ mid_lod,
+    const int8_t* __restrict__ mid_loq, const float* __restrict__ xn) {
+#if STRATA_GR_Q8_TC_SM80
+    constexpr int NB = 8, VW = 8 * NB * Q8B / 16;
+    __shared__ uint4 w[4][VW];
+    const int t = threadIdx.x, warp = t / 32, lane = t % 32;
+    const int d0 = blockIdx.x * 8;
+    const int c = warp % 4;
+    const uint4* src = reinterpret_cast<const uint4*>(a.q8_up + (c * N + d0) * NB * Q8B);
+    for (int i = (warp / 4) * 32 + lane; i < VW; i += 64) w[c][i] = __ldg(src + i);
+    __syncthreads();
+    const int base = warp * 8;
+    if (base >= a.n_tok) return;
+    const int g = lane / 4, l = lane % 4;
+    const int x0 = base + 2 * l, x1 = x0 + 1;
+    const int row = base + g < a.n_tok ? base + g : base;
+    const int r0 = x0 < a.n_tok ? x0 : base;
+    const int r1 = x1 < a.n_tok ? x1 : base;
+    float dots[4][2];
+#pragma unroll
+    for (int pair = 0; pair < 4; pair += 2) {
+        float p[4][4] = {};
+#pragma unroll
+        for (int k = 0; k < NB; ++k) {
+            const auto read = [&](int sc, int off) {
+                const uint8_t* b = reinterpret_cast<const uint8_t*>(w[sc]) + (g * NB + k) * Q8B + off;
+                return q8_smem_ld16(b) | (q8_smem_ld16(b + 2) << 16);
+            };
+            const auto scale = [&](int sc) {
+                return q8_half(q8_smem_ld16(reinterpret_cast<const uint8_t*>(w[sc]) + (g * NB + k) * Q8B));
+            };
+            const uint32_t* q = reinterpret_cast<const uint32_t*>(mid_loq + row * LR + k * 32);
+            int32_t d[4] = {};
+            gr_mma_s8_m16n8k32(d,read(pair,2+4*l),read(pair+1,2+4*l),
+                               read(pair,18+4*l),read(pair+1,18+4*l),q[l],q[l+4]);
+            const float sw0 = scale(pair), sw1 = scale(pair+1);
+            const float dx0 = mid_lod[r0 * NB + k], dx1 = mid_lod[r1 * NB + k];
+            p[k/2][0] = fmaf(sw0 * dx0, float(d[0]), p[k/2][0]);
+            p[k/2][1] = fmaf(sw0 * dx1, float(d[1]), p[k/2][1]);
+            p[k/2][2] = fmaf(sw1 * dx0, float(d[2]), p[k/2][2]);
+            p[k/2][3] = fmaf(sw1 * dx1, float(d[3]), p[k/2][3]);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            dots[pair+i/2][i%2] = (p[0][i]+p[1][i]) + (p[2][i]+p[3][i]);
+    }
+#pragma unroll
+    for (int b = 0; b < 2; ++b) {
+        const int j = x0 + b;
+        if (j < a.n_tok) {
+            float sum = 0;
+#pragma unroll
+            for (int sc = 0; sc < 4; ++sc) {
+                const float x = xn[j * D + sc * N + d0 + g] * mid_rs[j * 4 + sc];
+                sum = __fadd_rn(sum, __fmul_rn(x, sigmoidf_(dots[sc][b])));
+            }
+            a.mixed[j * N + d0 + g] = sum * 0.25f;
+        }
+    }
+#endif
+}
+
+#endif
 
 // Zero-SMEM, zero-barrier, zero-spill NT=32 exact FP32 Q8_0 down kernel reading precomputed L2-resident xn!
 __global__ void __launch_bounds__(THREADS, 4) gr_wide_exact_down_xn_kernel(
@@ -11373,7 +11737,7 @@ __global__ void __launch_bounds__(256) gr_wide_exact_quant_mixed_kernel(
 }
 
 static bool fused_gr_q8_wide_exact_cuda(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
-                                        unsigned long long* stamp_buf, int stamp_i0, bool* out_q8) {
+                                        unsigned long long* stamp_buf, int stamp_i0, bool* out_q8, bool tiled) {
     if (n_tok <= kFusedGrMaxT || n_tok > 128 || xn_scratch == nullptr) return false;
     if (hc_q8_tc_mode() != 1 || !dense_i8_tc_supported()) return false;
     if (a[0].q8_down == nullptr || a[0].q8_up == nullptr || a[0].lo == nullptr) return false;
@@ -11381,7 +11745,7 @@ static bool fused_gr_q8_wide_exact_cuda(const FusedGrArgs* a, int n_tok, float* 
     if (((UP8_COLS * (LR / 32) * Q8B) % 16) != 0 || (((uintptr_t) a[0].q8_up & 15u) != 0)) return false;
 #if defined(STRATA_Q4_OPT)
     if constexpr (N == 2048 && HC == 4 && LR == 256) {
-        if (hc_q8_sm120_q4_opt() || hc_q8_fast_mode() > 0 || hc_q8_up_fast_mode() > 0 ||
+        if (hc_q8_sm120_q4_opt() || hc_q8_fast_mode() > 0 || (!tiled && hc_q8_up_fast_mode() > 0) ||
             hc_soa128_lookup(a[0].q8_down) != 0 || hc_soa128_lookup(a[0].q8_up) != 0)
             return false;
     }
@@ -11392,6 +11756,16 @@ static bool fused_gr_q8_wide_exact_cuda(const FusedGrArgs* a, int n_tok, float* 
 
     const bool apply = a[0].apply;
     const bool has_inj = (a[0].q8_inject != nullptr || a[0].w_inject != nullptr) && a[0].inject_out != nullptr;
+    if (tiled) {
+        // Check the tile limits before launching the prepass, which may write the residual in place.
+        if (n_tok > 64 || (has_inj && !a[0].q8_inject) || !a[0].R || !a[0].rs ||
+            !a[0].mixed || !a[0].w_norm || (apply && (!a[0].bo_prev || !a[0].inj_prev || !a[0].R_out)))
+            return false;
+        const uintptr_t vectors = uintptr_t(xn_scratch) | uintptr_t(a[0].R) | uintptr_t(a[0].w_norm) |
+                                 uintptr_t(a[0].R_out) | uintptr_t(a[0].bo_prev);
+        const uintptr_t weights = uintptr_t(a[0].q8_down) | uintptr_t(a[0].q8_inject);
+        if ((vectors & 15u) || (weights & 1u)) return false;
+    }
     const bool want_q8 = a[0].q8_mixed != nullptr;
     constexpr size_t kQ8RowBytes = (size_t) (N / 32) * 36u;
     for (int t = 0; t < n_tok; ++t) {
@@ -11411,10 +11785,22 @@ static bool fused_gr_q8_wide_exact_cuda(const FusedGrArgs* a, int n_tok, float* 
     int dev = 0;
     float* u_buf = nullptr;
     if (cudaGetDevice(&dev) == cudaSuccess && dev >= 0 && dev < 64) {
+        if (tiled) {
+            int major = 0, minor = 0;
+            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            if (major != 8 || minor != 6) return false;
+        }
         if (g_wide_gr_scr[dev].u_buf == nullptr) {
             cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
-            if (cudaStreamIsCapturing((cudaStream_t) stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone)
+            const cudaError_t capture_status = cudaStreamIsCapturing((cudaStream_t) stream, &cap_st);
+            if (capture_status == cudaSuccess && cap_st == cudaStreamCaptureStatusNone)
                 wide_gr_ensure_scratch(dev);
+            else if (tiled && capture_status != cudaSuccess)
+                (void) cudaGetLastError();
         }
         u_buf = g_wide_gr_scr[dev].u_buf;
     } else {
@@ -11423,6 +11809,7 @@ static bool fused_gr_q8_wide_exact_cuda(const FusedGrArgs* a, int n_tok, float* 
 
     auto align4 = [](size_t n) -> size_t { return (n + 3u) & ~size_t(3u); };
     const bool use_xn_prepass = (u_buf != nullptr) && (n_tok <= (STRATA_VERIFY_MAX_T > kFusedGrWideT ? STRATA_VERIFY_MAX_T : kFusedGrWideT));
+    if (tiled && !use_xn_prepass) return false;
     float* part = use_xn_prepass ? u_buf : xn_scratch;
     float* ssg = part + align4((size_t) n_tok * Q8_NKC * PR);
     float* mid_rs = ssg + align4((size_t) n_tok * Q8_NKC);
@@ -11439,10 +11826,21 @@ static bool fused_gr_q8_wide_exact_cuda(const FusedGrArgs* a, int n_tok, float* 
 
     cudaStream_t st = (cudaStream_t) stream;
     if (use_xn_prepass) {
-        gr_wide_exact_norm_kernel<<<dim3((unsigned) Q8_NKC, (unsigned) n_tok), THREADS, 0, st>>>(wa, xn_scratch, ssg);
+        gr_wide_exact_norm_kernel<<<dim3((unsigned) Q8_NKC, (unsigned) n_tok), THREADS, 0, st>>>(wa, xn_scratch, ssg, tiled);
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
-        const dim3 gd((unsigned) (LR / WARPS + 1), (unsigned) Q8_NKC, (unsigned) ((n_tok + 31) / 32));
-        gr_wide_exact_down_xn_kernel<<<gd, THREADS, 0, st>>>(wa, xn_scratch, part);
+#if defined(STRATA_Q4_OPT)
+        if (tiled) {
+            const dim3 grid(LR / 8 + int(has_inj), Q8_NKC);
+            if (n_tok == 64)
+                gr_down_fp32_tile<true><<<grid, THREADS, 0, st>>>(wa, xn_scratch, part);
+            else
+                gr_down_fp32_tile<false><<<grid, THREADS, 0, st>>>(wa, xn_scratch, part);
+        } else
+#endif
+        {
+            const dim3 gd((unsigned) (LR / WARPS + 1), (unsigned) Q8_NKC, (unsigned) ((n_tok + 31) / 32));
+            gr_wide_exact_down_xn_kernel<<<gd, THREADS, 0, st>>>(wa, xn_scratch, part);
+        }
     } else {
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
         constexpr int kDownRpw = ((LR % (WARPS * 2)) == 0) ? 2 : 1;
@@ -11451,8 +11849,13 @@ static bool fused_gr_q8_wide_exact_cuda(const FusedGrArgs* a, int n_tok, float* 
     }
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
     gr_wide_exact_mid_kernel<<<(unsigned) n_tok, THREADS, 0, st>>>(wa, part, ssg, mid_rs, mid_lod, mid_loq);
-    const unsigned up_y = (n_tok >= 64) ? 2u : 1u;
-    gr_wide_exact_up_kernel<<<dim3((unsigned) UP8_BLOCKS, up_y), THREADS, 0, st>>>(wa, mid_rs, mid_lod, mid_loq);
+    const unsigned up_y = (!tiled && n_tok >= 64) ? 2u : 1u;
+#if defined(STRATA_Q4_OPT)
+    if (tiled)
+        gr_up_fp32_tile<<<UP8_BLOCKS, THREADS, 0, st>>>(wa, mid_rs, mid_lod, mid_loq, xn_scratch);
+    else
+#endif
+        gr_wide_exact_up_kernel<<<dim3((unsigned) UP8_BLOCKS, up_y), THREADS, 0, st>>>(wa, mid_rs, mid_lod, mid_loq);
     if (want_q8) {
         gr_wide_exact_quant_mixed_kernel<<<dim3((unsigned) (N / 256), (unsigned) n_tok), 256, 0, st>>>(
             wa.mixed, reinterpret_cast<WideGrQ81Block*>(wa.q8_mixed), n_tok);
@@ -14003,8 +14406,10 @@ static bool gr_pair16(const FusedGrArgs* a, float* scratch, cudaStream_t st) {
         hc_q8_tc_mode() != 1 || hc_q8_fast_mode() != 0 || fused_gr_hc_soa128_enabled() ||
         hc_q8_up_fast_mode() != 1 || !hc_q8_up_fast_sm80_ok() || !hc_q8_up_fast_cluster_ok<t, true>())
         return false;
-    const char* ns = std::getenv("STRATA_GR_DOWN_NOSPILL");
-    if (!ns || ns[0] != '1' || std::getenv("STRATA_GR_DOWN_RPW")) return false;
+    char option[32]{};
+    const char* ns = strata::core::runtime_option("STRATA_GR_DOWN_NOSPILL", option);
+    char rpw_option[32]{};
+    if (!ns || ns[0] != '1' || strata::core::runtime_option("STRATA_GR_DOWN_RPW", rpw_option)) return false;
     GrPair args{};
     for (int z = 0; z < 2; ++z) {
         auto& m = args.slice[z];
@@ -14168,9 +14573,22 @@ bool fused_gr_read_planned(cuda_provider::GrSchedule schedule,const FusedGrArgs*
                                 || strata::core::kqp_cuda_active()
 #endif
         ;
+#if defined(STRATA_Q4_OPT)
+    if constexpr (N == 2048 && HC == 4 && LR == 256) {
+        static const bool requested = [] {
+            char option[32]{};
+            const char* v = strata::core::runtime_option("STRATA_HC_FP32_TILE", option);
+            return v && std::strcmp(v, "1") == 0;
+        }();
+        if (requested && n_tok <= 64 && hc_wide_enabled() && a[0].q8_down) {
+            bool q8_ex = false;
+            if (fused_gr_q8_wide_exact_cuda(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, &q8_ex, true)) return q8_ex;
+        }
+    }
+#endif
     if (cuda_kqp_exact) {
         bool q8_ex = false;
-        if (fused_gr_q8_wide_exact_cuda(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, &q8_ex)) return q8_ex;
+        if (fused_gr_q8_wide_exact_cuda(a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0, &q8_ex, false)) return q8_ex;
     }
 #else
     const bool cuda_kqp_exact = false;
@@ -14624,7 +15042,8 @@ static bool hc_soa128_sm75_enabled() {
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
     if constexpr (N != 2048 || HC != 4 || LR != 256) return false;
     static const int env = [] {
-        const char* v = std::getenv("STRATA_HC_SOA128_SM75");
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_HC_SOA128_SM75", option);
         return (v != nullptr && v[0] == '1' && v[1] == '\0') ? 1 : 0;
     }();
     if (!env) return false;
@@ -14651,7 +15070,8 @@ static bool hc_soa128_sm75_enabled() {
 bool fused_gr_hc_soa128_enabled() {
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
     if (hc_soa128_sm75_enabled()) return true;
-    const char* v = std::getenv("STRATA_HC_SOA128");
+    char option[32]{};
+    const char* v = strata::core::runtime_option("STRATA_HC_SOA128", option);
     if (v == nullptr || v[0] != '1' || v[1] != '\0') return false;
     // Wide down quantizes normalized activations to Q8_1; SoA slices use FP32.
     // Keep AoS at load time whenever a later window can take the wide path.
@@ -15119,7 +15539,8 @@ int fused_gr_variant() {
     const int v = dev >= 0 && dev < 64 ? g_variant[dev].load() : 0;
     if (v > 0) return v;
     // not checked on this card: the plain read, unless STRATA_HC_SPLIT names a variant (a test such as gr_parity)
-    const char* e = std::getenv("STRATA_HC_SPLIT");
+    char option[32]{};
+    const char* e = strata::core::runtime_option("STRATA_HC_SPLIT", option);
     return e != nullptr && (e[0] == '1' || e[0] == '2') ? env_variant() : kHcPlain;
 }
 
@@ -15278,14 +15699,16 @@ void fused_gr_check() {
     }
     fused_gr_bf16tc_prewarm(nullptr);
     if (dev >= 0 && dev < 64) {
-        const char* chk = std::getenv("STRATA_HC_BF16TC_SM120_CHECK");
+        char option[32]{};
+        const char* chk = strata::core::runtime_option("STRATA_HC_BF16TC_SM120_CHECK", option);
         if (chk != nullptr && chk[0] == '1' && chk[1] == '\0') {
             const bool ok = fused_gr_bf16tc_sm120_selftest(true);
             std::fprintf(stderr, "strata hc: CUDA%d: BF16TC_SM120 0-ULP selftest: %s\n", dev, ok ? "PASS" : "FAIL");
         }
     }
 #endif
-    if (std::getenv("STRATA_VERIFY_PROFILE") != nullptr) {
+    char profile_option[32]{};
+    if (strata::core::runtime_option("STRATA_VERIFY_PROFILE", profile_option) != nullptr) {
         (void) gr_stamp_tmp_ptr(nullptr);
     }
     if (dev < 0 || dev >= 64 || g_variant[dev].load() > 0) return;
@@ -15676,7 +16099,11 @@ KFn kernel_t(int T) {
     return nullptr;
 }
 bool dp_on() {
-    static const bool dp = [] { const char* v = std::getenv("STRATA_HC_PERSIST"); return v != nullptr && std::atoi(v) == 3; }();
+    static const bool dp = [] {
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_HC_PERSIST", option);
+        return v != nullptr && std::atoi(v) == 3;
+    }();
     return dp;
 }
 KFn kernel_for(int T) { return dp_on() ? kernel_t<true>(T) : kernel_t<false>(T); }
@@ -15696,7 +16123,11 @@ void launch(const FusedGrArgs* a, int n_tok, const DevState& st, cudaStream_t s,
     kernel_for(n_tok)<<<NB, THREADS, 0, s>>>(f);
 }
 bool env_on() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_HC_PERSIST"); return v != nullptr && std::atoi(v) != 0; }();
+    static const bool on = [] {
+        char option[32]{};
+        const char* v = strata::core::runtime_option("STRATA_HC_PERSIST", option);
+        return v != nullptr && std::atoi(v) != 0;
+    }();
     return on;
 }
 }  // namespace hcp

@@ -893,6 +893,11 @@ private:
     const int32_t* h_res_ = nullptr;      ///< the host residency table (VerifyHits::h_res)
     bool device_plan_ = false;            ///< E-6: resident-only layers planned on the device (STRATA_VERIFY_DEVICE_PLAN)
     bool device_hits_ = false;            ///< STRATA_VERIFY_DEVICE_HITS: partial-VRAM hit groups planned on the device
+    bool wide_dispatch_ = false;          ///< this device and geometry support the opt-in mapped route ring
+    bool direct_cpu_misses(int groups) const;
+    static constexpr unsigned route_slots = 80;
+    static constexpr unsigned route_stride = 64;
+    static constexpr unsigned ple_signal = 8;   ///< word within the existing 64-byte flag allocation
     bool device_pcie_fill_ = false;       ///< STRATA_DEVICE_PCIE_FILL=1 (default off): on-device lookup+fill for pinned PCIe-only misses
     bool fetch_admit_active_ = false;     ///< STRATA_ADAPT_FETCH active: repeated loop passes cannot trust hits_.d_res
     bool no_pcie_share_ = false;          ///< set_no_pcie_share: --pcie-frac 0 without dynamic PCIe staging
