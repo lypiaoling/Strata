@@ -10,6 +10,7 @@
 //   * Orthogonal to --loop-adapter and --control-vector-scaled: composes cleanly with both.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -44,6 +45,7 @@ struct PeftAdapterInfo {
     int num_hooks = 0;
     uint64_t bytes_vram = 0;
     uint64_t digest = 0;
+    bool targets_lm_head = false;
 };
 
 struct PeftLoraRegistry {
@@ -55,6 +57,11 @@ struct PeftLoraRegistry {
 
     bool loaded() const { return is_loaded && !adapters.empty(); }
     int count() const { return (int) adapters.size(); }
+
+    bool targets_lm_head() const {
+        return std::any_of(adapters.begin(), adapters.end(),
+                           [](const PeftAdapterInfo& adapter) { return adapter.targets_lm_head; });
+    }
 
     uint32_t mask(int64_t layer, PeftTarget target) const {
         if (!is_loaded || layer < 0 || layer >= n_layers) return 0u;

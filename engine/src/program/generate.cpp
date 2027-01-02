@@ -12993,6 +12993,11 @@ int main(int argc, char** argv) {
         }
 #endif
     };
+#if defined(STRATA_HAVE_DFLASH2) && defined(STRATA_RTX30_CUDA)
+    const bool df2_indexed_serial = df2_solo && o.serve && o.batch <= 0 && o.pipeline_windows == 0 &&
+        !multi_gpu && !native_head.is_split() && !o.prefill_head_alias && g.n_embd == 2048;
+    df2.enable_indexed_head(df2_indexed_serial);
+#endif
     auto df2_head_bytes = [&]() -> int64_t {
         if (df2_expect_share) return 0;   // (its logits are in the 48 MiB the callers add)
         if (strata::core::Dflash2Drafter::head_native()) return (int64_t) 7 * n_vocab * (int64_t) sizeof(float);   // STRATA_DF2_HEAD=native: no pruned copy, the logits of every row
@@ -13003,6 +13008,17 @@ int main(int argc, char** argv) {
             const long size = std::ftell(f);
             std::fclose(f);
             if (size >= 4 && size % 4 == 0) {
+#if defined(STRATA_HAVE_DFLASH2) && defined(STRATA_RTX30_CUDA)
+                using Drafter = strata::core::Dflash2Drafter;
+                const int64_t listed_rows = size / 4;
+                bytes += df2.indexed_book_bytes((size_t) listed_rows);
+                if (df2_indexed_serial && listed_rows >= strata::kernels::kDf2TopK && listed_rows <= n_vocab &&
+                    native_head.weights() && (reinterpret_cast<uintptr_t>(native_head.weights()) & 15u) == 0) {
+                    const int64_t indexed_rows = std::min<int64_t>(n_vocab, listed_rows + Drafter::context_limit());
+                    if (Drafter::indexed_head_usable(native_head.type(), Drafter::kDrafts, indexed_rows))
+                        return bytes + indexed_rows * sizeof(int32_t);
+                }
+#endif
 #if defined(STRATA_Q4_LITE)
                 const int64_t n_rows = (int64_t) (size / 4);
                 int64_t est_bytes = n_rows * (int64_t) native_head.row_bytes();

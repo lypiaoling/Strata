@@ -1,5 +1,5 @@
 // src/kernels/cuda/q6k_tc_exact.cuh - Clean-room MIT 0-ULP coalesced cp.async.cg + exact-4
-// mma.m16n8k16 Q6_K wide MMVQ kernel (sm_80+, opt-in via STRATA_Q6K_TC_EXACT=1|2, ncols = 9..16).
+// mma.m16n8k16 Q6_K wide MMVQ kernel (sm_80+, opt-in via STRATA_Q6K_TC_EXACT=1|2, ncols = 8..16).
 //
 // MIT License
 // Copyright (c) 2026 Strata contributors
@@ -38,14 +38,17 @@
 //       * Superblocks are visited in exact (w = 0..3, it = 0..nit-1) order (chunk = w + 4*it),
 //         folded into sm.sum in exact w = 0,1,2,3 order, and reduced in exact XOR-butterfly tree
 //         ((0+4)+(2+6)) + ((1+5)+(3+7)) then (c0+c2)+(c1+c3).
-//   - Zero extra VRAM (+0 MiB), 1 kernel covering all ncols = 9..16, PDL stage-0 weight prefetch.
+//   - Zero extra VRAM (+0 MiB), 1 kernel covering all ncols = 8..16, PDL stage-0 weight prefetch.
 #pragma once
 
 namespace {
 
 #if !defined(__HIPCC__) && !defined(STRATA_GPU_METAL)
 [[maybe_unused]] static int q6k_tc_exact_mode() {
-    static const int mode = q6k_tc_exact::parse_mode(std::getenv("STRATA_Q6K_TC_EXACT"));
+    static const int mode = [] {
+        char value[16]{};
+        return q6k_tc_exact::parse_mode(strata::core::runtime_option("STRATA_Q6K_TC_EXACT", value));
+    }();
     return mode;
 }
 #else

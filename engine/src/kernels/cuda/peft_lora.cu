@@ -1034,6 +1034,11 @@ bool peft_lora_load(const std::string& name, const std::string& path, float defa
     info.num_hooks = (int) hooks.size();
     info.bytes_vram = bytes_vram;
     info.digest = digest;
+    // Preserve this metadata even when the legacy loader skips unsupported head tensors.
+    info.targets_lm_head = std::any_of(tensors.begin(), tensors.end(), [](const auto& entry) {
+        const std::string& key = entry.first;
+        return key.rfind("lm_head.", 0) == 0 || key.find(".lm_head.") != std::string::npos;
+    });
 
     g_reg.adapters.push_back(info);
     g_host_hooks.push_back(std::move(hooks));

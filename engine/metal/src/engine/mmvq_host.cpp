@@ -59,6 +59,10 @@ std::size_t native_q8_1_bytes(int n_in, int ncols) {
 }
 std::size_t native_q8_1_il_bytes(int n_in, int ncols) { return native_q8_1_bytes(n_in, ncols) * 2; }
 bool native_mmvq_il_supported(int, int, int) { return false; }
+bool native_mmvq_il_indexed_supported(int, int, int) { return false; }
+void native_mmvq_il_indexed(int, const void*, const int32_t*, const void*, const void*, float*, int, int, int, void*) {
+    throw std::invalid_argument("native_mmvq_il_indexed is CUDA only");
+}
 bool native_q8_0_packed_eligible(int, int) { return false; }
 bool native_q8_0_packed_enabled() { return false; }
 bool native_q6_k_packed_enabled() { return false; }

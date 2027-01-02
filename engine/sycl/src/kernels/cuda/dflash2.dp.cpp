@@ -2042,8 +2042,10 @@ inline float df2_q4row_at(const uint8_t* row, int idx) {
 }
 }  // namespace
 
-void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
+void df2_select(const float* hp, const float* unary, const int32_t* tok, Df2Book pred, Df2Book succ, int rank, int rows,
                 const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4) {
+    const auto* pred_cb = pred.base;
+    const auto* succ_cb = succ.base;
     if (rank != 256) throw std::invalid_argument("df2_select: the selector rank must be 256");
     sycl::queue* q = strata::q_of(stream);
     const size_t q4_row_bytes = static_cast<size_t>(rank / 32) * 18;
@@ -2167,21 +2169,21 @@ static void df2_bf16_pairs(sycl::queue& q, const float* hp, const float* unary, 
 
 
 #endif
-void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
+void df2_select(const float* hp, const float* unary, const int32_t* tok, Df2Book pred, Df2Book succ, int rank, int rows,
                 const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4, float* pair_scratch) {
 #ifdef STRATA_Q4_LITE
     if (pair_scratch && !cb_q4 && rank == 256 && rows > 1) {
         auto& q = *strata::q_of(stream);
         if (q.is_in_order() && qwen4_bmg::resident() && qwen4_bmg::verify(q.get_device()) &&
             strata::kqp_b70::enabled(q.get_device())) {
-            df2_bf16_pairs(q, hp, unary, tok, pred_cb, succ_cb, rows, anchor_tok, out_tok, out_prob, pair_scratch);
+            df2_bf16_pairs(q, hp, unary, tok, pred.base, succ.base, rows, anchor_tok, out_tok, out_prob, pair_scratch);
             return;
         }
     }
 #else
     (void) pair_scratch;
 #endif
-    df2_select(hp, unary, tok, pred_cb, succ_cb, rank, rows, anchor_tok, out_tok, out_prob, stream, cb_q4);
+    df2_select(hp, unary, tok, pred, succ, rank, rows, anchor_tok, out_tok, out_prob, stream, cb_q4);
 }
 
 void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream) {

@@ -67,6 +67,10 @@ public:
     /// drafter would gather; bind then uses them instead of a second copy (about 213 MiB on Flash-Next) and checks the vocabulary against the file.
     struct SharedHead { const uint8_t* rows = nullptr; const int32_t* vocab_dev = nullptr; const std::vector<int32_t>* vocab_host = nullptr; int64_t n = 0; int type = -1; };
     void share_head(const SharedHead& s) { shared_ = s; }
+    static bool indexed_head_usable(int head_type, int ndraft, int64_t rows);
+    static int64_t context_limit();
+    void enable_indexed_head(bool on) { allow_index_ = on; }
+    size_t indexed_book_bytes(size_t listed_rows) const;
     bool head_shared() const { return dhead_shared_; }
     /// Tests: an embedding callback and a head given as raw rows of `head_type` (a native_mmvq type).
     using EmbedFn = std::function<void(const int32_t* tokens_dev, int n, float* out, cudaStream_t)>;
@@ -323,16 +327,17 @@ public:
     int64_t batch_slot_rounds = 0;
 
 private:
-    struct Tensor { std::string name, dtype; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
+    struct Tensor { std::string name, dtype; int64_t rows = 0, cols = 0; uint64_t file_off = 0, device_off = 0, bytes = 0; };
     const Tensor& find(const std::string& name) const;
-    const void* q8(const std::string& name) const { return blob_ + find(name).off; }
-    const float* f32(const std::string& name) const { return reinterpret_cast<const float*>(blob_ + find(name).off); }
+    const void* q8(const std::string& name) const { return blob_ + find(name).device_off; }
+    const float* f32(const std::string& name) const { return reinterpret_cast<const float*>(blob_ + find(name).device_off); }
     /// planar Q8 matrices (1..3 of them, same input width) times the planar activations in xqp_ / xdp_ (ncols columns)
     void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd, bool prefer_tc = false);
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true,
                         const int32_t* pos_dev = nullptr, const int32_t* epoch_dev = nullptr,
                         bool defer_log_join = false);
     bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
+    void run_indexed_head(const void* xq, float* logits, int ncols, cudaStream_t cs);
     void select_head(const float* logits, int count, cudaStream_t stream);
     bool split_head_ = false;
     bool split_block_ = false;
@@ -364,6 +369,10 @@ private:
     const GreenPartition* green_ = nullptr;
     cudaStream_t cs_ = nullptr;
     std::vector<Tensor> tensors_;
+    // The pack owner also owns these allocations. Slot clones borrow the descriptors.
+    uint8_t* host_books_ = nullptr;
+    uint8_t* hot_books_ = nullptr;
+    kernels::Df2Book pred_book_, succ_book_;
     uint8_t* blob_ = nullptr;
     bool blob_shared_ = false;      ///< blob_ (and the bound head) belong to the parent drafter (clone_for_slot)
     float* landing_ = nullptr;
@@ -397,6 +406,15 @@ private:
     int64_t n_dvocab_ = 0;
     int32_t* dvocab_ = nullptr;
     uint8_t* dhead_ = nullptr;      ///< the draft vocabulary's head rows (owned), or null with head_w_ the whole head
+    bool allow_index_ = false, head_indexed_ = false;
+    int64_t ctx_base_ = 0, ctx_cap_ = 0, ctx_used_ = 0;
+    bool ctx_needs_clear_ = false, ctx_error_ = false;
+    std::vector<uint8_t> in_vocab_;
+    std::vector<int32_t> ctx_vocab_pend_;
+    int32_t* h_ctx_ids_ = nullptr;
+    void ctx_reset();
+    void ctx_note(int32_t tok);
+    bool ctx_flush(cudaStream_t cs, std::string& err);
     SharedHead shared_;             ///< offered by the MTP drafter (DF-05)
     bool dhead_shared_ = false;     ///< dhead_ / dvocab_ are the MTP drafter's, not freed here
 #if defined(STRATA_Q4_LITE)

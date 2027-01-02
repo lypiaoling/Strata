@@ -589,9 +589,9 @@ void test_parser_and_eligibility() {
         check(eligible(2, true, 2048, 248320, 16, 16, 0x1000u + w_off, 0x2000u, 0x3000u, true, true),
               "eligible mode=2 lm_head even w_addr");
     }
-    for (int nc = 9; nc <= 16; ++nc) {
-        check(eligible(1, true, 256, 256, nc, 16, 0x1002u, 0x2000u, 0x3004u, true, true), "eligible mode=1 ncols=9..16");
-        check(eligible(2, true, 2048, 1024, nc, 16, 0x100Eu, 0x2000u, 0x3008u, true, true), "eligible mode=2 ncols=9..16");
+    for (int nc = 8; nc <= 16; ++nc) {
+        check(eligible(1, true, 256, 256, nc, 16, 0x1002u, 0x2000u, 0x3004u, true, true), "eligible mode=1 ncols=8..16");
+        check(eligible(2, true, 2048, 1024, nc, 16, 0x100Eu, 0x2000u, 0x3008u, true, true), "eligible mode=2 ncols=8..16");
     }
 
     // Negative controls
@@ -603,14 +603,14 @@ void test_parser_and_eligibility() {
     check(!eligible(1, true, 384, 248320, 16, 16, 0x1000u, 0x2000u, 0x3000u, true, true), "n_in % 256 != 0 rejected");
     check(!eligible(1, true, 2048, 255, 16, 16, 0x1000u, 0x2000u, 0x3000u, true, true), "mode=1 n_out < 256 rejected");
     check(!eligible(2, true, 2048, 1023, 16, 16, 0x1000u, 0x2000u, 0x3000u, true, true), "mode=2 n_out < 1024 rejected");
-    check(!eligible(1, true, 2048, 248320, 8, 16, 0x1000u, 0x2000u, 0x3000u, true, true), "ncols=8 rejected");
+    check(!eligible(1, true, 2048, 248320, 7, 16, 0x1000u, 0x2000u, 0x3000u, true, true), "ncols=7 rejected");
     check(!eligible(1, true, 2048, 248320, 17, 32, 0x1000u, 0x2000u, 0x3000u, true, true), "ncols=17 rejected");
     check(!eligible(1, true, 2048, 248320, 16, 8, 0x1000u, 0x2000u, 0x3000u, true, true), "narrow max_cols=8 rejected");
     check(!eligible(1, true, 2048, 248320, 16, 16, 0x1001u, 0x2000u, 0x3000u, true, true), "odd w_addr rejected");
     check(!eligible(1, true, 2048, 248320, 16, 16, 0x1000u, 0x2004u, 0x3000u, true, true), "unaligned x_addr rejected");
     check(!eligible(1, true, 2048, 248320, 16, 16, 0x1000u, 0x2000u, 0x3002u, true, true), "unaligned y_addr rejected");
 
-    // blocks_dense_tc precedence checks (must ONLY fire for Q6_K=14, multi_exact=true, n_out>=min_n_out, ncols=9..16)
+    // blocks_dense_tc precedence checks (must ONLY fire for Q6_K=14, multi_exact=true, n_out>=min_n_out, ncols=8..16)
     check(blocks_dense_tc(1, true, kTypeQ6K, 256, 9, 16), "blocks_dense_tc mode=1 Q6_K n_out=256 ncols=9");
     check(blocks_dense_tc(2, true, kTypeQ6K, 1024, 16, 16), "blocks_dense_tc mode=2 Q6_K n_out=1024 ncols=16");
     check(blocks_dense_tc(2, true, kTypeQ6K, 248320, 16, 16), "blocks_dense_tc mode=2 lm_head ncols=16");
@@ -623,7 +623,8 @@ void test_parser_and_eligibility() {
     check(!blocks_dense_tc(1, true, 12, 2048, 16, 16), "blocks_dense_tc does not block Q4_K");
     check(!blocks_dense_tc(1, true, 13, 2048, 16, 16), "blocks_dense_tc does not block Q5_K");
     check(!blocks_dense_tc(1, true, 23, 2048, 16, 16), "blocks_dense_tc does not block IQ4_XS");
-    check(!blocks_dense_tc(1, true, kTypeQ6K, 248320, 8, 16), "blocks_dense_tc ncols=8 false");
+    check(blocks_dense_tc(1, true, kTypeQ6K, 248320, 8, 16), "blocks_dense_tc ncols=8 true");
+    check(!blocks_dense_tc(1, true, kTypeQ6K, 248320, 7, 16), "blocks_dense_tc ncols=7 false");
     check(!blocks_dense_tc(1, true, kTypeQ6K, 248320, 17, 32), "blocks_dense_tc ncols=17 false");
     check(!blocks_dense_tc(1, true, kTypeQ6K, 248320, 16, 8), "blocks_dense_tc narrow max_cols=8 false");
 }
@@ -801,7 +802,8 @@ void test_bit_exact_parity_all_shapes() {
         // chunks == 5 (tests chunk == chunks-1 arriving at step=1, NOT final step!)
         {1280, 33, 14, 10, true,  false},
         {1280, 16, 15, 12, true,  true },
-        // lm_head K=2048 across all even base alignments + odd/multiple n_out + all ncols 9..16
+        // lm_head K=2048 across all even base alignments + odd/multiple n_out + all ncols 8..16
+        {2048, 17,  8,  2, true,  false},
         {2048, 16,  9,  0, true,  false},
         {2048, 32, 10,  2, true,  false},
         {2048, 17, 11,  4, true,  true },
